@@ -1,9 +1,9 @@
 /// Generic `AudioEffect` implementation: adds whatever audio/MIDI buses
 /// `mkapk_vst3_input_channels()`/`_output_channels()`/`_accepts_midi()`
-/// report, then forwards `process`/`setState`/`getState` to the bridge's
+/// report, then forwards `setupProcessing`/`process`/`setState`/`getState` to the bridge's
 /// `mkapk_vst3_processor_*` functions -- no plugin-specific code (see
 /// `VstBridge.h`). Everything else (`setBusArrangements`, `getBusArrangement`,
-/// `canProcessSampleSize`, `setupProcessing`, `setActive`,
+/// `canProcessSampleSize`, `setActive`,
 /// `getProcessContextRequirements`) is handled correctly by `AudioEffect`'s
 /// own default implementation already, so this class doesn't override them.
 #pragma once
@@ -25,6 +25,7 @@ public:
     Steinberg::tresult PLUGIN_API terminate() SMTG_OVERRIDE;
     Steinberg::tresult PLUGIN_API setState(Steinberg::IBStream* state) SMTG_OVERRIDE;
     Steinberg::tresult PLUGIN_API getState(Steinberg::IBStream* state) SMTG_OVERRIDE;
+    Steinberg::tresult PLUGIN_API setupProcessing(Steinberg::Vst::ProcessSetup& setup) SMTG_OVERRIDE;
     Steinberg::tresult PLUGIN_API process(Steinberg::Vst::ProcessData& data) SMTG_OVERRIDE;
 
 private:

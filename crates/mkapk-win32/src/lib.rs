@@ -16,3 +16,5 @@ pub use image::ImageRegistry;
 pub use render::{D2DRenderBackend, render_to_hwnd, render_to_hwnd_with_registries};
 pub use text::{TextCache, TextLayout, TextRegistry, draw_text_to_hwnd, font_key_for_bytes};
 pub use window::Win32Window;
+#[cfg(target_os = "windows")]
+pub use window::translate_mouse_message;

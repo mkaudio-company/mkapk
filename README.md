@@ -32,7 +32,7 @@ Underneath the single project, this workspace also provides the platform-agnosti
 | `cargo xtask new-plugin` scaffolding | Implemented | Generates a new `plugins/<slug>` crate from `plugins/gain`'s template, fresh CIDs/FourCCs, trimmed to the formats you pick |
 | Windows Win32 + Direct2D backend | Implemented | Runtime validation pending Windows host |
 | macOS AppKit + CoreGraphics backend | Implemented & tested | Custom `drawRect:`-based `NSView` (not `lockFocus`, which doesn't reliably composite) |
-| Real mouse input | Implemented | `mouseDown:`/`mouseDragged:`/`mouseUp:` on macOS, `WM_LBUTTONDOWN`/`UP`/`MOUSEMOVE` on Windows test host |
+| Real mouse input | Implemented | `mouseDown:`/`mouseDragged:`/`mouseUp:` on macOS, `WM_LBUTTONDOWN`/`UP`/`MOUSEMOVE` on Windows (editor windows and test host), with modifier keys; moves are only sent while the button is held |
 | Retained widget tree + lifecycle | Implemented | |
 | Box/flex layout engine | Implemented | |
 | HiDPI scaling | Implemented | Per-monitor DPI aware on Windows; backing scale on macOS |
@@ -54,7 +54,7 @@ Underneath the single project, this workspace also provides the platform-agnosti
 | `mkapk-host` | `Processor` and `PluginEditor`/host abstraction traits, lock-free parameter gateway (`LockFreeParameterGateway`) and peak meter (`PeakMeter`). `#![deny(unsafe_code)]`. |
 | `mkapk-res` | Resource IDs, static embedding, typed registry, SVG/PNG decoders. `#![deny(unsafe_code)]`. |
 | `mkapk-widgets` | Built-in controls: `Slider`, `Knob`, `Button`, `Label`, plus theme. `#![deny(unsafe_code)]`. |
-| `mkapk-accessibility` | Accessibility backend trait and platform stubs. |
+| `mkapk-accessibility` | Accessibility backend trait, with a no-op and a logging backend (the real macOS bridge is in `mkapk-mac`). |
 | `mkapk-win32` | Win32 windowing, Direct2D render backend, DirectWrite text, D3D11 GPU surface. |
 | `mkapk-mac` | AppKit/NSView windowing, CoreGraphics render backend (`drawRect:`-based `GuiPaintView`, with real mouse input), CoreText text, Metal GPU surface. |
 | `mkapk-standalone` | Standalone desktop host: real `cpal` audio I/O (input + output device selection, ring-buffer-bridged duplex capture/playback) and a real window, wired to any `Processor` + `PluginEditor` pair. |
@@ -255,6 +255,21 @@ Every plugin format has been checked against its real, official host-vendor vali
 | AAX | Avid's `AAXValidator.framework` C API (`test.data_model`, `.load_unload`, `.parameters`, `.parameter_traversal.linear`, `.page_table.load`, `.describe_validation`) | 6/6 tests pass |
 
 Getting each of these to pass surfaced and fixed real bugs, not hypothetical ones — e.g. AU's manufacturer OSType needing a non-lowercase character, a `<string>`/`<integer>` Info.plist type mismatch that silently deregistered the whole component, a real render crash from an unhandled null `AudioBuffer.mData`, VST3's mandatory `IProcessContextRequirements` (added in 3.7), and the AAX SDK CMake gaps described above.
+
+These results predate the changes below, so re-run the validators before a release.
+
+## Unreleased changes
+
+Behavior and API changes since 0.1.1:
+
+- **Audio Unit**: the editor keeps updating, shows host automation, and can be reopened; parameters are readable before `Initialize`; unknown parameter ids are rejected; instruments no longer get an input channel. `create_instance` and `au_entry!` take an editor closure that can be called repeatedly (`Fn`).
+- **VST3**: the plugin gets the real sample rate before processing, saved state reaches the controller and open editors, and out-of-range parameter indices are harmless.
+- **Standalone**: device buffers over 4,096 frames are rendered completely, captured channels can't swap, and the macOS window is named after the executable.
+- **Text**: drawn upright on macOS, and white by default on both platforms; set another color with `TextLayout::with_color`.
+- **Mouse input**: a handler may repaint, replace or remove itself on macOS; on Windows, `Win32Window` opens, idles and closes its editor and passes mouse input to it, and drags continue outside the window.
+- **Windows colors**: translucent colors are no longer darkened twice.
+- **Widgets**: `Slider` and `Knob` are both a `ParameterControl`; `Button` and `Label` can draw their own text via `set_text_layout`.
+- **Core and host**: clicks go to the topmost sibling; `NormalizedValue::new(NaN)` is 0; a full parameter queue drops its oldest change, not the newest; `ChannelBuffers` passes audio to a `Processor` without allocating, for up to 32 channels each way.
 
 ## Development
 

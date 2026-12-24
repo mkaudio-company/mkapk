@@ -1,3 +1,5 @@
+//! Hosts a `PluginEditor` in an `NSView` and hands it to Audio Unit hosts.
+
 use core::ffi::c_void;
 use std::ptr;
 
@@ -48,6 +50,12 @@ mod macos {
     use super::*;
     use cocoa::base::{id, nil};
     use cocoa::foundation::{NSPoint, NSRect, NSSize};
+    use core_foundation::base::TCFType;
+    use core_foundation::date::CFAbsoluteTimeGetCurrent;
+    use core_foundation::runloop::{
+        CFRunLoop, CFRunLoopTimer, CFRunLoopTimerContext, CFRunLoopTimerInvalidate,
+        CFRunLoopTimerRef, kCFRunLoopCommonModes,
+    };
     use mkapk_core::Sizef;
     use mkapk_host::{EditorHost, NormalizedValue, ParameterId, ParentWindowHandle};
     use objc::declare::ClassDecl;
@@ -63,6 +71,50 @@ mod macos {
     struct AuEditorState {
         editor: Box<dyn PluginEditor>,
         host: Box<dyn EditorHost>,
+        idle_timer: Option<CFRunLoopTimer>,
+    }
+
+    impl Drop for AuEditorState {
+        fn drop(&mut self) {
+            if let Some(timer) = self.idle_timer.take() {
+                unsafe { CFRunLoopTimerInvalidate(timer.as_concrete_TypeRef()) };
+                self.editor.close();
+            }
+        }
+    }
+
+    /// How often `PluginEditor::idle` runs while the view exists.
+    const IDLE_INTERVAL_SECONDS: f64 = 1.0 / 60.0;
+
+    extern "C" fn idle_timer_fired(_timer: CFRunLoopTimerRef, state_ptr: *mut c_void) {
+        // SAFETY: `AuEditorState`'s `Drop` invalidates the timer, so it only
+        // fires, on the view's own thread, while the state is alive.
+        let state = unsafe { &mut *(state_ptr as *mut AuEditorState) };
+        state.editor.idle();
+    }
+
+    /// Starts calling `idle` on the current thread's run loop, also while a
+    /// menu is open or the mouse is being dragged.
+    fn start_idle_timer(state_ptr: *mut c_void) -> CFRunLoopTimer {
+        let mut context = CFRunLoopTimerContext {
+            version: 0,
+            info: state_ptr,
+            retain: None,
+            release: None,
+            copyDescription: None,
+        };
+        unsafe {
+            let timer = CFRunLoopTimer::new(
+                CFAbsoluteTimeGetCurrent() + IDLE_INTERVAL_SECONDS,
+                IDLE_INTERVAL_SECONDS,
+                0,
+                0,
+                idle_timer_fired,
+                &mut context,
+            );
+            CFRunLoop::get_current().add_timer(&timer, kCFRunLoopCommonModes);
+            timer
+        }
     }
 
     struct AuEditorHost;
@@ -99,11 +151,8 @@ mod macos {
         unsafe {
             let view: *mut Object = msg_send![super(this, class!(NSView)), initWithFrame: frame];
 
+            // The pending state is still `create_au_view`'s to free.
             if view == nil {
-                let state_ptr = take_pending_state();
-                if !state_ptr.is_null() {
-                    let _ = Box::from_raw(state_ptr as *mut AuEditorState);
-                }
                 return nil;
             }
 
@@ -112,6 +161,7 @@ mod macos {
                 let state = &mut *(state_ptr as *mut AuEditorState);
                 let handle = ParentWindowHandle::Mac(view as *mut c_void);
                 state.editor.open(handle, &*state.host);
+                state.idle_timer = Some(start_idle_timer(state_ptr));
                 state.editor.resize(Sizef::new(
                     frame.size.width as f32,
                     frame.size.height as f32,
@@ -143,9 +193,7 @@ mod macos {
         unsafe {
             let state_ptr: *mut c_void = *this.get_ivar(IVAR_NAME);
             if !state_ptr.is_null() {
-                let state = &mut *(state_ptr as *mut AuEditorState);
-                state.editor.close();
-                let _ = Box::from_raw(state_ptr as *mut AuEditorState);
+                drop(Box::from_raw(state_ptr as *mut AuEditorState));
             }
 
             let _: () = msg_send![super(this, class!(NSView)), dealloc];
@@ -228,7 +276,11 @@ mod macos {
             let Some(editor) = crate::component::build_editor(instance_ptr) else {
                 return nil;
             };
-            create_au_view(editor, preferred_size.width, preferred_size.height) as *mut Object
+            // Cocoa convention: the caller of a method like this one doesn't
+            // own the result, so without this every opened view would leak.
+            let view: id =
+                create_au_view(editor, preferred_size.width, preferred_size.height) as id;
+            msg_send![view, autorelease]
         }
     }
 
@@ -268,12 +320,15 @@ mod macos {
         let _ = factory_class();
     }
 
+    /// Creates a view that runs `editor`, or null on failure. The caller owns
+    /// the returned `NSView` and must release it.
     pub fn create_au_view(editor: Box<dyn PluginEditor>, width: f64, height: f64) -> *mut c_void {
         unsafe {
             let cls = au_view_class();
             let state = Box::new(AuEditorState {
                 editor,
                 host: Box::new(AuEditorHost),
+                idle_timer: None,
             });
             let state_ptr = Box::into_raw(state) as *mut c_void;
 
@@ -383,15 +438,7 @@ mod tests {
             id: slider_id,
             ..LayoutNode::default()
         });
-        let layout = engine.compute(
-            &tree,
-            LayoutConstraints {
-                min_width: Some(100.0),
-                max_width: Some(100.0),
-                min_height: Some(24.0),
-                max_height: Some(24.0),
-            },
-        );
+        let layout = engine.compute(&tree, LayoutConstraints::tight(Sizef::new(100.0, 24.0)));
 
         let layout_box = layout.get(slider_id).unwrap();
         let slider_node = tree.find(slider_id).unwrap();

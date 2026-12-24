@@ -1,3 +1,5 @@
+//! A push button.
+
 use core::cell::Cell;
 
 use mkapk_core::{
@@ -6,6 +8,7 @@ use mkapk_core::{
 };
 
 use crate::Theme;
+use crate::control::{call, is_empty};
 
 const MIN_BUTTON_WIDTH: f32 = 80.0;
 const BUTTON_HEIGHT: f32 = 36.0;
@@ -13,6 +16,7 @@ const BUTTON_HEIGHT: f32 = 36.0;
 pub struct Button {
     id: WidgetId,
     label: String,
+    text_layout: TextLayoutId,
     theme: Theme,
     frame: Cell<Rectf>,
     on_click: Cell<Option<Box<dyn FnMut()>>>,
@@ -23,6 +27,7 @@ impl Button {
         Self {
             id: WidgetId::new(),
             label: label.into(),
+            text_layout: TextLayoutId(0),
             theme,
             frame: Cell::new(Rectf::default()),
             on_click: Cell::new(None),
@@ -41,6 +46,12 @@ impl Button {
         self.label = label.into();
     }
 
+    /// Selects the registered text layout to draw, id 0 by default. Widgets
+    /// with different texts need different ids.
+    pub fn set_text_layout(&mut self, text_layout: TextLayoutId) {
+        self.text_layout = text_layout;
+    }
+
     pub fn on_click<F>(&self, callback: F)
     where
         F: FnMut() + 'static,
@@ -55,14 +66,14 @@ impl Widget for Button {
     }
 
     fn layout(&self, _constraints: LayoutConstraints) -> Sizef {
-        let text_width = self.label.len() as f32 * self.theme.font_size * 0.6;
+        let text_width = self.theme.estimate_text_width(&self.label);
         let width = (text_width + self.theme.padding.horizontal()).max(MIN_BUTTON_WIDTH);
         Sizef::new(width, BUTTON_HEIGHT)
     }
 
     fn paint(&self, commands: &mut CommandList) {
         let frame = self.frame.get();
-        if frame.size.width <= 0.0 || frame.size.height <= 0.0 {
+        if is_empty(frame) {
             return;
         }
 
@@ -84,7 +95,7 @@ impl Widget for Button {
                 frame.origin.x + self.theme.padding.left,
                 frame.origin.y + self.theme.padding.top,
             ),
-            text: TextLayoutId(0),
+            text: self.text_layout,
         });
     }
 
@@ -96,10 +107,7 @@ impl Widget for Button {
         if !frame.contains(event.position) {
             return EventResponse::Bubble;
         }
-        if let Some(mut callback) = self.on_click.take() {
-            callback();
-            self.on_click.set(Some(callback));
-        }
+        call(&self.on_click, |callback| callback());
         EventResponse::Handled
     }
 

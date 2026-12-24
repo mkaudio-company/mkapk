@@ -1,6 +1,6 @@
 #![allow(unexpected_cfgs)]
 
-use mkapk_core::{Pointf, Sizef, TextLayoutId};
+use mkapk_core::{Color, Pointf, Sizef, TextLayoutId};
 
 #[cfg(target_os = "windows")]
 use mkapk_core::RenderBackend;
@@ -33,6 +33,7 @@ pub struct TextLayout {
     font_bytes: Vec<u8>,
     size: Sizef,
     baseline: f32,
+    color: Color,
 }
 
 #[cfg(target_os = "windows")]
@@ -156,7 +157,14 @@ impl TextLayout {
             font_bytes,
             size,
             baseline,
+            color: mkapk_core::WHITE,
         }
+    }
+
+    /// Sets the text color, which is white by default.
+    pub fn with_color(mut self, color: Color) -> Self {
+        self.color = color;
+        self
     }
 
     pub fn size(&self) -> Sizef {
@@ -168,7 +176,7 @@ impl TextLayout {
     }
 
     pub fn draw(&self, backend: &mut D2DRenderBackend<'_>, position: Pointf) {
-        backend.draw_text_layout(&self.layout, position, mkapk_core::WHITE);
+        backend.draw_text_layout(&self.layout, position, self.color);
     }
 }
 
@@ -391,6 +399,10 @@ pub struct TextLayout;
 impl TextLayout {
     pub fn new(_text: &str, _font_size: f32) -> Self {
         Self
+    }
+
+    pub fn with_color(self, _color: Color) -> Self {
+        self
     }
 
     pub fn with_font(_text: &str, _font_size: f32, _font_bytes: &[u8]) -> Self {

@@ -1,3 +1,4 @@
+//! The plugin editor contract and the services a host offers it.
 use crate::parameter::{NormalizedValue, ParameterId};
 
 pub trait PluginEditor {

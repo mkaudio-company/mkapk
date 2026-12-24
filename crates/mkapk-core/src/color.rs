@@ -1,3 +1,4 @@
+//! 8-bit RGBA colors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Color {
     pub r: u8,
@@ -15,27 +16,23 @@ impl Color {
         Self::new(r, g, b, 255)
     }
 
-    #[allow(clippy::manual_clamp)]
+    /// Converts channels in `0.0..=1.0`, clamping values outside of it.
     pub fn from_f32(r: f32, g: f32, b: f32, a: f32) -> Self {
         fn channel(value: f32) -> u8 {
-            let clamped = if value < 0.0 {
-                0.0
-            } else if value > 1.0 {
-                1.0
-            } else {
-                value
-            };
-            (clamped * 255.0 + 0.5) as u8
+            (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
         }
         Self::new(channel(r), channel(g), channel(b), channel(a))
     }
 
+    /// The channels as `[r, g, b, a]` in `0.0..=1.0`, with straight alpha.
+    pub fn to_f32(&self) -> [f32; 4] {
+        [self.r, self.g, self.b, self.a].map(|channel| channel as f32 / 255.0)
+    }
+
+    /// Like [`Color::to_f32`], with the color channels multiplied by alpha.
     pub fn to_premultiplied_f32(&self) -> [f32; 4] {
-        let a = self.a as f32 / 255.0;
-        let r = self.r as f32 / 255.0 * a;
-        let g = self.g as f32 / 255.0 * a;
-        let b = self.b as f32 / 255.0 * a;
-        [r, g, b, a]
+        let [r, g, b, a] = self.to_f32();
+        [r * a, g * a, b * a, a]
     }
 }
 

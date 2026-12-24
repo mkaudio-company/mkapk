@@ -29,7 +29,7 @@
 //! state (e.g. a filter's delay line) would need AAX's private-data
 //! instance-lifecycle (`ResetFieldData`) instead, which this bridge does
 //! not implement.
-use mkapk_host::{MidiMessage, NormalizedValue, ParameterId, Processor};
+use mkapk_host::{MidiMessage, NormalizedValue, ParameterId, ParameterInfo, Processor};
 
 /// Fixed capacity for the number of parameters this bridge can expose to
 /// AAX. Must match `kAaxGeneric_MaxParams` in `cpp/mkapk_aax_bridge.h` exactly.
@@ -44,14 +44,13 @@ pub fn parameter_count<P: Processor>(make_processor: &mut impl FnMut() -> P) -> 
     processor.parameters().len().min(MAX_PARAMS) as i32
 }
 
+fn parameter(processor: &impl Processor, index: i32) -> Option<&ParameterInfo> {
+    processor.parameters().get(usize::try_from(index).ok()?)
+}
+
 pub fn parameter_id<P: Processor>(make_processor: &mut impl FnMut() -> P, index: i32) -> u32 {
     let processor = make_processor();
-    index
-        .try_into()
-        .ok()
-        .and_then(|i: usize| processor.parameters().get(i))
-        .map(|p| p.id.0)
-        .unwrap_or(0)
+    parameter(&processor, index).map(|p| p.id.0).unwrap_or(0)
 }
 
 /// Copies the UTF-8 bytes of parameter `index`'s name into the caller-owned
@@ -71,12 +70,7 @@ pub unsafe fn parameter_name<P: Processor>(
         return 0;
     }
     let processor = make_processor();
-    let name = index
-        .try_into()
-        .ok()
-        .and_then(|i: usize| processor.parameters().get(i))
-        .map(|p| p.name)
-        .unwrap_or("");
+    let name = parameter(&processor, index).map(|p| p.name).unwrap_or("");
 
     let capacity = out_capacity as usize;
     let bytes = name.as_bytes();
@@ -94,10 +88,7 @@ pub unsafe fn parameter_name<P: Processor>(
 
 pub fn parameter_default<P: Processor>(make_processor: &mut impl FnMut() -> P, index: i32) -> f32 {
     let processor = make_processor();
-    index
-        .try_into()
-        .ok()
-        .and_then(|i: usize| processor.parameters().get(i))
+    parameter(&processor, index)
         .map(|p| p.default_value.get() as f32)
         .unwrap_or(0.0)
 }
@@ -108,10 +99,7 @@ pub fn parameter_step_count<P: Processor>(
     index: i32,
 ) -> i32 {
     let processor = make_processor();
-    index
-        .try_into()
-        .ok()
-        .and_then(|i: usize| processor.parameters().get(i))
+    parameter(&processor, index)
         .and_then(|p| p.step_count)
         .map(|c| c as i32)
         .unwrap_or(0)

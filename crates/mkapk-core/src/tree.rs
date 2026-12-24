@@ -1,3 +1,4 @@
+//! The retained widget tree.
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -39,6 +40,9 @@ impl Tree {
         }
     }
 
+    /// Adds `widget` as the last child of `parent`. The first widget inserted
+    /// becomes the root; any later one is only reachable from the root if
+    /// `parent` is a widget in the tree.
     pub fn insert(&mut self, widget: Box<dyn Widget>, parent: Option<WidgetId>) -> WidgetId {
         let id = widget.id();
         if self.root.is_none() {
@@ -63,6 +67,7 @@ impl Tree {
         id
     }
 
+    /// Removes the widget and everything below it.
     pub fn remove(&mut self, id: WidgetId) -> Option<Box<dyn Widget>> {
         let children: Vec<WidgetId> = self.nodes.get(&id)?.children.clone();
         for child in children {
@@ -150,20 +155,11 @@ impl Tree {
                 }
             }
             TraverseOrder::BreadthFirst => {
-                if let Some(root) = self.root {
-                    let mut queue = Vec::new();
-                    queue.push(root);
-                    let mut i = 0;
-                    while i < queue.len() {
-                        let id = queue[i];
-                        i += 1;
-                        result.push(id);
-                        if let Some(node) = self.nodes.get(&id) {
-                            for &child in &node.children {
-                                queue.push(child);
-                            }
-                        }
-                    }
+                result.extend(self.root);
+                let mut next = 0;
+                while let Some(&id) = result.get(next) {
+                    result.extend_from_slice(self.children_of(id));
+                    next += 1;
                 }
             }
         }
@@ -183,18 +179,14 @@ impl Tree {
 
     fn traverse_pre(&self, id: WidgetId, result: &mut Vec<WidgetId>) {
         result.push(id);
-        if let Some(node) = self.nodes.get(&id) {
-            for &child in &node.children {
-                self.traverse_pre(child, result);
-            }
+        for &child in self.children_of(id) {
+            self.traverse_pre(child, result);
         }
     }
 
     fn traverse_post(&self, id: WidgetId, result: &mut Vec<WidgetId>) {
-        if let Some(node) = self.nodes.get(&id) {
-            for &child in &node.children {
-                self.traverse_post(child, result);
-            }
+        for &child in self.children_of(id) {
+            self.traverse_post(child, result);
         }
         result.push(id);
     }

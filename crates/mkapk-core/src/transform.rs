@@ -1,37 +1,42 @@
+//! 2D affine transforms.
+use core::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+
 use crate::geometry::Point;
 
-const TWO_PI: f32 = 2.0 * core::f32::consts::PI;
+const TWO_PI: f32 = 2.0 * PI;
 
+/// `core` has no trigonometry without `std`, so this reduces the angle to
+/// `0..=PI/4`, where a short Taylor series is exact to `f32` precision.
 pub(crate) fn sin_cos(x: f32) -> (f32, f32) {
     let mut theta = x % TWO_PI;
     if theta < 0.0 {
         theta += TWO_PI;
     }
 
-    let (sign_sin, sign_cos, y) = if theta <= core::f32::consts::FRAC_PI_2 {
+    let (sign_sin, sign_cos, y) = if theta <= FRAC_PI_2 {
         (1.0, 1.0, theta)
-    } else if theta <= core::f32::consts::PI {
-        (1.0, -1.0, core::f32::consts::PI - theta)
-    } else if theta <= 3.0 * core::f32::consts::FRAC_PI_2 {
-        (-1.0, -1.0, theta - core::f32::consts::PI)
+    } else if theta <= PI {
+        (1.0, -1.0, PI - theta)
+    } else if theta <= 3.0 * FRAC_PI_2 {
+        (-1.0, -1.0, theta - PI)
     } else {
         (-1.0, 1.0, TWO_PI - theta)
     };
 
-    let y2 = y * y;
-    let y3 = y2 * y;
-    let y5 = y3 * y2;
-    let y7 = y5 * y2;
-    let y9 = y7 * y2;
-
-    let sin = y - y3 / 6.0 + y5 / 120.0 - y7 / 5_040.0 + y9 / 362_880.0;
-
-    let y4 = y2 * y2;
-    let y6 = y4 * y2;
-    let y8 = y6 * y2;
-    let cos = 1.0 - y2 / 2.0 + y4 / 24.0 - y6 / 720.0 + y8 / 40_320.0;
-
+    let (sin, cos) = if y <= FRAC_PI_4 {
+        taylor_sin_cos(y)
+    } else {
+        let (sin, cos) = taylor_sin_cos(FRAC_PI_2 - y);
+        (cos, sin)
+    };
     (sign_sin * sin, sign_cos * cos)
+}
+
+fn taylor_sin_cos(y: f32) -> (f32, f32) {
+    let y2 = y * y;
+    let sin = y * (1.0 - y2 / 6.0 * (1.0 - y2 / 20.0 * (1.0 - y2 / 42.0 * (1.0 - y2 / 72.0))));
+    let cos = 1.0 - y2 / 2.0 * (1.0 - y2 / 12.0 * (1.0 - y2 / 30.0 * (1.0 - y2 / 56.0)));
+    (sin, cos)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -90,6 +95,7 @@ impl Transform {
         }
     }
 
+    /// Applies `self` first and `other` second.
     pub fn then(&self, other: &Transform) -> Self {
         Self {
             m11: self.m11 * other.m11 + self.m12 * other.m21,
@@ -99,6 +105,23 @@ impl Transform {
             m31: self.m31 * other.m11 + self.m32 * other.m21 + other.m31,
             m32: self.m31 * other.m12 + self.m32 * other.m22 + other.m32,
         }
+    }
+
+    /// The transform that undoes this one, or `None` if it flattens everything
+    /// onto a line or a point.
+    pub fn invert(&self) -> Option<Self> {
+        let det = self.m11 * self.m22 - self.m12 * self.m21;
+        if det == 0.0 || !det.is_finite() {
+            return None;
+        }
+        Some(Self {
+            m11: self.m22 / det,
+            m12: -self.m12 / det,
+            m21: -self.m21 / det,
+            m22: self.m11 / det,
+            m31: (self.m21 * self.m32 - self.m22 * self.m31) / det,
+            m32: (self.m12 * self.m31 - self.m11 * self.m32) / det,
+        })
     }
 
     pub fn apply(&self, point: Point<f32>) -> Point<f32> {
@@ -144,5 +167,34 @@ mod tests {
         let scale = Transform::scale(2.0, 2.0);
         let composed = scale.then(&translate);
         assert_eq!(composed.apply(Pointf::new(1.0, 1.0)), Pointf::new(3.0, 2.0));
+    }
+
+    #[test]
+    fn sin_cos_is_accurate_everywhere() {
+        extern crate std;
+        for step in -2000..2000 {
+            let x = step as f32 * 0.01;
+            let (sin, cos) = sin_cos(x);
+            // The reduction of large angles limits the precision, not the series.
+            assert!(
+                (sin as f64 - std::primitive::f64::sin(x as f64)).abs() < 2e-6,
+                "sin {x}"
+            );
+            assert!(
+                (cos as f64 - std::primitive::f64::cos(x as f64)).abs() < 2e-6,
+                "cos {x}"
+            );
+        }
+    }
+
+    #[test]
+    fn invert_undoes_a_transform() {
+        let t = Transform::scale(2.0, 4.0)
+            .then(&Transform::rotate(0.7))
+            .then(&Transform::translate(3.0, -5.0));
+        let p = Point::new(1.5, -2.5);
+        let back = t.invert().unwrap().apply(t.apply(p));
+        assert!(back.distance_squared(p) < 1e-10);
+        assert_eq!(Transform::scale(0.0, 1.0).invert(), None);
     }
 }

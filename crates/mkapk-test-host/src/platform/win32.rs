@@ -2,7 +2,7 @@
 
 use std::ptr::null_mut;
 
-use mkapk_core::{Event, Modifiers, MouseButton, MouseEvent, PointerEvent, Pointf};
+use mkapk_core::Event;
 use mkapk_host::ParentWindowHandle;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetStockObject, HBRUSH, WHITE_BRUSH};
@@ -33,29 +33,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE => {
             let sink_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut InputSink;
             if !sink_ptr.is_null() {
-                let x = (lparam.0 as i32) & 0xFFFF;
-                let y = ((lparam.0 >> 16) as i32) & 0xFFFF;
-                let position = Pointf::new(x as f32, y as f32);
-                let event = match msg {
-                    WM_LBUTTONDOWN => Event::MouseDown(MouseEvent {
-                        button: MouseButton::Left,
-                        position,
-                        modifiers: Modifiers::default(),
-                        click_count: 1,
-                    }),
-                    WM_LBUTTONUP => Event::MouseUp(MouseEvent {
-                        button: MouseButton::Left,
-                        position,
-                        modifiers: Modifiers::default(),
-                        click_count: 1,
-                    }),
-                    _ => Event::MouseMove(PointerEvent {
-                        position,
-                        modifiers: Modifiers::default(),
-                    }),
-                };
-                let sink = &mut *sink_ptr;
-                let _ = sink(event);
+                if let Some(event) = mkapk_win32::translate_mouse_message(hwnd, msg, wparam, lparam)
+                {
+                    let sink = &mut *sink_ptr;
+                    let _ = sink(event);
+                }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }

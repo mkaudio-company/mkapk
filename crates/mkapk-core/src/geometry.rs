@@ -1,3 +1,4 @@
+//! Points, sizes, rectangles and insets, generic over the coordinate type.
 use core::ops::{Add, Mul, Sub};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -18,16 +19,18 @@ impl<T: Default> Point<T> {
     }
 }
 
-impl<T: Add<Output = T>> Point<T> {
-    #[allow(clippy::should_implement_trait)]
-    pub fn add(self, other: Self) -> Self {
+impl<T: Add<Output = T>> Add for Point<T> {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
         Self::new(self.x + other.x, self.y + other.y)
     }
 }
 
-impl<T: Sub<Output = T>> Point<T> {
-    #[allow(clippy::should_implement_trait)]
-    pub fn sub(self, other: Self) -> Self {
+impl<T: Sub<Output = T>> Sub for Point<T> {
+    type Output = Self;
+
+    fn sub(self, other: Self) -> Self {
         Self::new(self.x - other.x, self.y - other.y)
     }
 }
@@ -119,21 +122,30 @@ impl<T: Copy + PartialOrd + Default + Add<Output = T> + Sub<Output = T>> Rect<T>
     }
 }
 
+fn min<T: PartialOrd>(a: T, b: T) -> T {
+    if b < a { b } else { a }
+}
+
+fn max<T: PartialOrd>(a: T, b: T) -> T {
+    if b > a { b } else { a }
+}
+
 impl<T> Rect<T>
 where
-    T: Copy
-        + PartialOrd
-        + Default
-        + Add<Output = T>
-        + Sub<Output = T>
-        + Mul<Output = T>
-        + core::cmp::Ord,
+    T: Copy + PartialOrd + Default + Add<Output = T> + Sub<Output = T> + Mul<Output = T>,
 {
+    /// The area covered by both rectangles; its size is zero where they do not overlap.
     pub fn intersect(self, other: Self) -> Self {
-        let min_x = self.origin.x.max(other.origin.x);
-        let min_y = self.origin.y.max(other.origin.y);
-        let max_x = (self.origin.x + self.size.width).min(other.origin.x + other.size.width);
-        let max_y = (self.origin.y + self.size.height).min(other.origin.y + other.size.height);
+        let min_x = max(self.origin.x, other.origin.x);
+        let min_y = max(self.origin.y, other.origin.y);
+        let max_x = min(
+            self.origin.x + self.size.width,
+            other.origin.x + other.size.width,
+        );
+        let max_y = min(
+            self.origin.y + self.size.height,
+            other.origin.y + other.size.height,
+        );
 
         let width = if max_x > min_x {
             max_x - min_x
@@ -149,6 +161,7 @@ where
         Self::new(Point::new(min_x, min_y), Size::new(width, height))
     }
 
+    /// The smallest rectangle containing both; empty rectangles are ignored.
     pub fn union(self, other: Self) -> Self {
         if self.is_empty() {
             return other;
@@ -157,10 +170,16 @@ where
             return self;
         }
 
-        let min_x = self.origin.x.min(other.origin.x);
-        let min_y = self.origin.y.min(other.origin.y);
-        let max_x = (self.origin.x + self.size.width).max(other.origin.x + other.size.width);
-        let max_y = (self.origin.y + self.size.height).max(other.origin.y + other.size.height);
+        let min_x = min(self.origin.x, other.origin.x);
+        let min_y = min(self.origin.y, other.origin.y);
+        let max_x = max(
+            self.origin.x + self.size.width,
+            other.origin.x + other.size.width,
+        );
+        let max_y = max(
+            self.origin.y + self.size.height,
+            other.origin.y + other.size.height,
+        );
 
         Self::new(
             Point::new(min_x, min_y),
@@ -243,8 +262,8 @@ mod tests {
     fn point_arithmetic() {
         let a = Point::new(1.0, 2.0);
         let b = Point::new(3.0, 4.0);
-        assert_eq!(a.add(b), Point::new(4.0, 6.0));
-        assert_eq!(b.sub(a), Point::new(2.0, 2.0));
+        assert_eq!(a + b, Point::new(4.0, 6.0));
+        assert_eq!(b - a, Point::new(2.0, 2.0));
         assert_eq!(a.scale(2.0), Point::new(2.0, 4.0));
     }
 
@@ -320,5 +339,19 @@ mod tests {
         assert_eq!(i.horizontal(), 4);
         assert_eq!(i.vertical(), 6);
         assert_eq!(Insets::uniform(5), Insets::new(5, 5, 5, 5));
+    }
+
+    #[test]
+    fn float_rects_intersect_and_unite() {
+        let a = Rectf::new(Pointf::new(0.0, 0.0), Sizef::new(10.0, 10.0));
+        let b = Rectf::new(Pointf::new(4.0, 6.0), Sizef::new(10.0, 10.0));
+        assert_eq!(
+            a.intersect(b),
+            Rectf::new(Pointf::new(4.0, 6.0), Sizef::new(6.0, 4.0))
+        );
+        assert_eq!(
+            a.union(b),
+            Rectf::new(Pointf::new(0.0, 0.0), Sizef::new(14.0, 16.0))
+        );
     }
 }

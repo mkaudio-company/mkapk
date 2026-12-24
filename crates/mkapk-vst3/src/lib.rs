@@ -166,7 +166,7 @@ macro_rules! vst3_entry {
             $crate::processor::parameter_step_count(__mkapk_vst3_parameters(), index)
         }
         #[unsafe(no_mangle)]
-        pub extern "C" fn mkapk_vst3_midi_cc_to_param(
+        pub unsafe extern "C" fn mkapk_vst3_midi_cc_to_param(
             midi_cc_number: i32,
             out_param_id: *mut u32,
         ) -> i32 {

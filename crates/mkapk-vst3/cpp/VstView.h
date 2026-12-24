@@ -10,9 +10,10 @@
 
 #include "VstController.h"
 
+#include "base/source/timer.h"
 #include "public.sdk/source/vst/vsteditcontroller.h"
 
-class VstEditorView : public Steinberg::Vst::EditorView {
+class VstEditorView : public Steinberg::Vst::EditorView, public Steinberg::ITimerCallback {
 public:
     explicit VstEditorView(VstController* controller);
     ~VstEditorView() override;
@@ -22,6 +23,10 @@ public:
     Steinberg::tresult PLUGIN_API canResize() SMTG_OVERRIDE { return Steinberg::kResultTrue; }
     void attachedToParent() SMTG_OVERRIDE;
     void removedFromParent() SMTG_OVERRIDE;
+    /// Drives the editor's `idle` (repaint, sending UI edits to the host).
+    void onTimer(Steinberg::Timer* timer) SMTG_OVERRIDE;
+
+    void parameterChanged(Steinberg::Vst::ParamID id, Steinberg::Vst::ParamValue value);
 
 private:
     // Host-callback thunks registered with the bridge (see
@@ -33,7 +38,11 @@ private:
     static void endEditThunk(void* context, uint32_t paramId);
     static void resizeViewThunk(void* context, float width, float height);
 
+    void closeEditor();
+
     void* editorHandle = nullptr;
+    Steinberg::Timer* idleTimer = nullptr;
+    bool isOpen = false;
 };
 
 #endif  // MKAPK_VST3_VIEW_H

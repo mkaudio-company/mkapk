@@ -95,11 +95,10 @@ impl ImageRegistry {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn register_and_fetch_rgba_image() {
         let mut registry = ImageRegistry::new();

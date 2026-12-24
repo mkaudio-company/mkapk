@@ -1,3 +1,4 @@
+//! Time-based animation of values, colors and transforms.
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::time::Duration;
@@ -7,28 +8,19 @@ use crate::transform::{Transform, sin_cos};
 
 const TWO_PI: f32 = 2.0 * core::f32::consts::PI;
 
-#[allow(clippy::manual_clamp)]
-fn clamp01(t: f32) -> f32 {
-    if t < 0.0 {
-        0.0
-    } else if t > 1.0 {
-        1.0
-    } else {
-        t
-    }
-}
-
-/// `exp(x)` approximation using a Taylor series. `core::f32` does not expose
-/// transcendental functions under `#![no_std]`, so we keep this local to the
-/// animation spring curve.
-fn manual_exp(x: f32) -> f32 {
+/// `exp(x)`: `core::f32` does not expose transcendental functions under
+/// `#![no_std]`. The argument is divided by 16 so that a short Taylor series
+/// is enough, and the result is squared back.
+fn exp(x: f32) -> f32 {
+    let x = x / 16.0;
     let mut term = 1.0;
     let mut sum = 1.0;
-    let mut n = 1.0;
-    while n < 16.0 {
-        term *= x / n;
+    for n in 1..8 {
+        term *= x / n as f32;
         sum += term;
-        n += 1.0;
+    }
+    for _ in 0..4 {
+        sum *= sum;
     }
     sum
 }
@@ -40,34 +32,28 @@ pub trait Animatable: Clone {
 
 impl Animatable for f32 {
     fn lerp(&self, other: &Self, t: f32) -> Self {
-        let t = clamp01(t);
+        let t = t.clamp(0.0, 1.0);
         *self + (*other - *self) * t
     }
 }
 
 impl Animatable for Color {
     fn lerp(&self, other: &Self, t: f32) -> Self {
-        let t = clamp01(t);
-        let inv = 1.0 - t;
-        let r = self.r as f32 / 255.0 * inv + other.r as f32 / 255.0 * t;
-        let g = self.g as f32 / 255.0 * inv + other.g as f32 / 255.0 * t;
-        let b = self.b as f32 / 255.0 * inv + other.b as f32 / 255.0 * t;
-        let a = self.a as f32 / 255.0 * inv + other.a as f32 / 255.0 * t;
-        Color::from_f32(r, g, b, a)
+        let (from, to) = (self.to_f32(), other.to_f32());
+        let channel = |i: usize| from[i].lerp(&to[i], t);
+        Color::from_f32(channel(0), channel(1), channel(2), channel(3))
     }
 }
 
 impl Animatable for Transform {
     fn lerp(&self, other: &Self, t: f32) -> Self {
-        let t = clamp01(t);
-        let inv = 1.0 - t;
         Transform {
-            m11: self.m11 * inv + other.m11 * t,
-            m12: self.m12 * inv + other.m12 * t,
-            m21: self.m21 * inv + other.m21 * t,
-            m22: self.m22 * inv + other.m22 * t,
-            m31: self.m31 * inv + other.m31 * t,
-            m32: self.m32 * inv + other.m32 * t,
+            m11: self.m11.lerp(&other.m11, t),
+            m12: self.m12.lerp(&other.m12, t),
+            m21: self.m21.lerp(&other.m21, t),
+            m22: self.m22.lerp(&other.m22, t),
+            m31: self.m31.lerp(&other.m31, t),
+            m32: self.m32.lerp(&other.m32, t),
         }
     }
 }
@@ -87,7 +73,7 @@ impl AnimationCurve {
     /// `t` is clamped to `[0, 1]` before easing. The returned value may lie
     /// outside `[0, 1]` for overshooting curves such as [`AnimationCurve::Spring`].
     pub fn ease(&self, t: f32) -> f32 {
-        let t = clamp01(t);
+        let t = t.clamp(0.0, 1.0);
         match self {
             AnimationCurve::Linear => t,
             AnimationCurve::EaseInOut => t * t * (3.0 - 2.0 * t),
@@ -98,7 +84,7 @@ impl AnimationCurve {
                 let (sin, cos) = sin_cos(omega * t);
                 // Under-damped spring: 1 - e^(-damping*t) * (cos(omega*t) + damping/omega * sin(omega*t))
                 // This form starts at 0, overshoots, and settles at 1.
-                let envelope = manual_exp(-DAMPING * t);
+                let envelope = exp(-DAMPING * t);
                 let oscillation = cos + (DAMPING / omega) * sin;
                 1.0 - envelope * oscillation
             }

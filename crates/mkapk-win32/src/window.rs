@@ -1,4 +1,9 @@
+//! Child windows that host a plugin editor, and Win32 mouse input.
+
 use mkapk_host::{EditorHost, ParentWindowHandle, PluginEditor};
+
+#[cfg(target_os = "windows")]
+use mkapk_core::{Event, Modifiers, MouseButton, MouseEvent, PointerEvent, Pointf};
 
 #[cfg(target_os = "windows")]
 use std::ptr::null_mut;
@@ -11,6 +16,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::HiDpi::*;
 #[cfg(target_os = "windows")]
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+#[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[cfg(target_os = "windows")]
@@ -19,6 +26,63 @@ struct EditorWindowState {
     #[allow(dead_code)]
     host: Box<dyn EditorHost>,
     size: mkapk_core::Sizef,
+}
+
+/// How often `PluginEditor::idle` runs.
+#[cfg(target_os = "windows")]
+const IDLE_INTERVAL_MS: u32 = 16;
+
+#[cfg(target_os = "windows")]
+const IDLE_TIMER_ID: usize = 1;
+
+/// Turns a left-button or mouse-move message into an [`Event`]. The mouse is
+/// captured while the button is down, so that a drag can leave the window;
+/// moves without the button held are ignored, as they are on macOS.
+///
+/// # Safety
+/// The arguments must be those `hwnd`'s window procedure was called with.
+#[cfg(target_os = "windows")]
+pub unsafe fn translate_mouse_message(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<Event> {
+    const MK_LBUTTON: usize = 0x0001;
+    const MK_SHIFT: usize = 0x0004;
+    const MK_CONTROL: usize = 0x0008;
+
+    // Signed: a captured drag can go left of or above the window.
+    let position = Pointf::new(
+        (lparam.0 & 0xFFFF) as u16 as i16 as f32,
+        ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as f32,
+    );
+    let modifiers = Modifiers {
+        shift: wparam.0 & MK_SHIFT != 0,
+        ctrl: wparam.0 & MK_CONTROL != 0,
+        ..Modifiers::default()
+    };
+    let button_event = MouseEvent {
+        button: MouseButton::Left,
+        position,
+        modifiers,
+        click_count: 1,
+    };
+    match msg {
+        WM_LBUTTONDOWN => {
+            SetCapture(hwnd);
+            Some(Event::MouseDown(button_event))
+        }
+        WM_LBUTTONUP => {
+            let _ = ReleaseCapture();
+            Some(Event::MouseUp(button_event))
+        }
+        WM_MOUSEMOVE if wparam.0 & MK_LBUTTON != 0 => Some(Event::MouseMove(PointerEvent {
+            position,
+            modifiers,
+        })),
+        _ => None,
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -37,7 +101,7 @@ impl Win32Window {
         parent: ParentWindowHandle,
         width: u32,
         height: u32,
-        editor: Box<dyn PluginEditor>,
+        mut editor: Box<dyn PluginEditor>,
         host: Box<dyn EditorHost>,
     ) -> Option<Self> {
         unsafe {
@@ -98,9 +162,12 @@ impl Win32Window {
         }
 
         let size = mkapk_core::Sizef::new(width as f32, height as f32);
+        editor.open(ParentWindowHandle::Windows(hwnd.0), &*host);
+        editor.resize(size);
         let state = Box::new(EditorWindowState { editor, host, size });
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+            SetTimer(Some(hwnd), IDLE_TIMER_ID, IDLE_INTERVAL_MS, None);
         }
 
         Some(Self { hwnd })
@@ -198,37 +265,36 @@ unsafe extern "system" fn wnd_proc(
         WM_DESTROY => {
             let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut EditorWindowState;
             if !state.is_null() {
-                drop(Box::from_raw(state));
+                let _ = KillTimer(Some(hwnd), IDLE_TIMER_ID);
                 let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let mut state = Box::from_raw(state);
+                state.editor.close();
             }
             LRESULT(0)
         }
-        WM_LBUTTONDOWN => {
-            let x = (lparam.0 as i32) & 0xFFFF;
-            let y = ((lparam.0 >> 16) as i32) & 0xFFFF;
-            println!("mouse_down x={} y={}", x, y);
+        WM_TIMER if wparam.0 == IDLE_TIMER_ID => {
+            let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut EditorWindowState;
+            if !state.is_null() {
+                (*state).editor.idle();
+            }
             LRESULT(0)
         }
-        WM_LBUTTONUP => {
-            let x = (lparam.0 as i32) & 0xFFFF;
-            let y = ((lparam.0 >> 16) as i32) & 0xFFFF;
-            println!("mouse_up x={} y={}", x, y);
-            LRESULT(0)
-        }
-        WM_MOUSEMOVE => {
-            let x = (lparam.0 as i32) & 0xFFFF;
-            let y = ((lparam.0 >> 16) as i32) & 0xFFFF;
-            println!("mouse_move x={} y={}", x, y);
-            LRESULT(0)
-        }
-        WM_KEYDOWN => {
-            let vk = wparam.0 as u32;
-            println!("key_down vk={}", vk);
-            LRESULT(0)
-        }
-        WM_KEYUP => {
-            let vk = wparam.0 as u32;
-            println!("key_up vk={}", vk);
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE => {
+            let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut EditorWindowState;
+            if !state.is_null() {
+                match translate_mouse_message(hwnd, msg, wparam, lparam) {
+                    Some(Event::MouseDown(event)) => {
+                        let _ = (*state).editor.on_mouse_down(&event);
+                    }
+                    Some(Event::MouseUp(event)) => {
+                        let _ = (*state).editor.on_mouse_up(&event);
+                    }
+                    Some(Event::MouseMove(event)) => {
+                        let _ = (*state).editor.on_mouse_move(&event);
+                    }
+                    _ => {}
+                }
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

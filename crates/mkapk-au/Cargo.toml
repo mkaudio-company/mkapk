@@ -28,3 +28,7 @@ core-foundation = "0.10.0"
 
 [dev-dependencies]
 mkapk-widgets = { workspace = true }
+
+[[test]]
+name = "view_lifecycle"
+harness = false

@@ -1,4 +1,6 @@
-use std::any::Any;
+//! A typed, caching registry of raw resources.
+
+use std::any::{Any, TypeId};
 use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -64,19 +66,20 @@ impl Resource for Font {
 
 #[derive(Debug, Default)]
 pub struct ResourceRegistry {
-    typed: BTreeMap<ResourceId, Arc<dyn Any + Send + Sync>>,
+    /// Decoded resources: one id can be loaded as several types.
+    typed: BTreeMap<(ResourceId, TypeId), Arc<dyn Any + Send + Sync>>,
     raw: BTreeMap<ResourceId, &'static [u8]>,
 }
 
 impl ResourceRegistry {
     pub fn new() -> Self {
-        Self {
-            typed: BTreeMap::new(),
-            raw: BTreeMap::new(),
-        }
+        Self::default()
     }
 
+    /// Registers `bytes`, dropping anything decoded from earlier bytes of the
+    /// same id.
     pub fn register_bytes(&mut self, id: ResourceId, bytes: &'static [u8]) {
+        self.evict(id);
         self.raw.insert(id, bytes);
     }
 
@@ -88,18 +91,20 @@ impl ResourceRegistry {
         let bytes = self.raw.get(&id).copied()?;
         let decoded = T::decode(bytes)?;
         let arc = Arc::new(decoded);
-        self.typed
-            .insert(id, arc.clone() as Arc<dyn Any + Send + Sync>);
+        self.typed.insert(
+            (id, TypeId::of::<T>()),
+            arc.clone() as Arc<dyn Any + Send + Sync>,
+        );
         Some(ResourceHandle::from(arc))
     }
 
     pub fn get<T: Resource>(&self, id: ResourceId) -> Option<ResourceHandle<T>> {
-        let arc = self.typed.get(&id)?;
+        let arc = self.typed.get(&(id, TypeId::of::<T>()))?;
         arc.clone().downcast::<T>().ok().map(ResourceHandle::from)
     }
 
     pub fn evict(&mut self, id: ResourceId) {
-        self.typed.remove(&id);
+        self.typed.retain(|(typed_id, _), _| *typed_id != id);
         self.raw.remove(&id);
     }
 }
@@ -133,6 +138,21 @@ mod tests {
         let handle2 = registry.load::<Image>(id).unwrap();
 
         assert!(core::ptr::eq(&*handle1, &*handle2));
+    }
+
+    #[test]
+    fn each_type_is_cached_separately() {
+        let id = ResourceId::new(4);
+        let mut registry = ResourceRegistry::new();
+        registry.register_bytes(id, b"both");
+
+        let image = registry.load::<Image>(id).unwrap();
+        let font = registry.load::<Font>(id).unwrap();
+        assert!(core::ptr::eq(&*image, &*registry.get::<Image>(id).unwrap()));
+        assert!(core::ptr::eq(&*font, &*registry.get::<Font>(id).unwrap()));
+
+        registry.register_bytes(id, b"new");
+        assert_eq!(*registry.load::<Image>(id).unwrap(), Image(b"new".to_vec()));
     }
 
     #[test]
