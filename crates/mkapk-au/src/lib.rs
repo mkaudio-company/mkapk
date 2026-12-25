@@ -24,6 +24,8 @@ pub use editor::AuEditor;
 
 #[cfg(all(feature = "au", target_os = "macos"))]
 pub mod component;
+#[cfg(all(feature = "au", target_os = "macos"))]
+mod preset;
 
 #[cfg(all(feature = "au", target_os = "macos"))]
 pub use au_sys;
