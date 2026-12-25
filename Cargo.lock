@@ -720,7 +720,7 @@ dependencies = [
 
 [[package]]
 name = "gain-plugin"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "mkapk-aax",
  "mkapk-au",
@@ -1047,7 +1047,7 @@ dependencies = [
 
 [[package]]
 name = "mkapk-aax"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "mkapk-core",
  "mkapk-host",
@@ -1056,14 +1056,14 @@ dependencies = [
 
 [[package]]
 name = "mkapk-accessibility"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "mkapk-core",
 ]
 
 [[package]]
 name = "mkapk-au"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "au-sys",
  "cocoa",
@@ -1076,14 +1076,14 @@ dependencies = [
 
 [[package]]
 name = "mkapk-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "criterion",
 ]
 
 [[package]]
 name = "mkapk-host"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "crossbeam-channel",
  "mkapk-core",
@@ -1091,7 +1091,7 @@ dependencies = [
 
 [[package]]
 name = "mkapk-mac"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cocoa",
  "core-foundation 0.10.1",
@@ -1105,7 +1105,7 @@ dependencies = [
 
 [[package]]
 name = "mkapk-res"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "image",
  "mkapk-core",
@@ -1116,7 +1116,7 @@ dependencies = [
 
 [[package]]
 name = "mkapk-standalone"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cocoa",
  "cpal",
@@ -1134,7 +1134,7 @@ dependencies = [
 
 [[package]]
 name = "mkapk-test-host"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cocoa",
  "core-graphics 0.24.0",
@@ -1149,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "mkapk-vst3"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "mkapk-core",
  "mkapk-host",
@@ -1157,7 +1157,7 @@ dependencies = [
 
 [[package]]
 name = "mkapk-widgets"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "mkapk-core",
  "mkapk-host",
@@ -1165,7 +1165,7 @@ dependencies = [
 
 [[package]]
 name = "mkapk-win32"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "mkapk-core",
  "mkapk-host",
@@ -1175,9 +1175,9 @@ dependencies = [
 
 [[package]]
 name = "mkgraphic"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f620383532a71d8217a09e51898aa36585760f25aa08fa84a5378283ee5dfea"
+checksum = "574ce11a97fa681d3bb6a9998bd800b32d3149d4e6827b782715aca0ee051ca8"
 dependencies = [
  "bitflags 2.13.0",
  "block2 0.5.1",
@@ -1202,6 +1202,7 @@ dependencies = [
  "windows 0.52.0",
  "winres",
  "x11rb",
+ "xkeysym",
 ]
 
 [[package]]
@@ -2682,6 +2683,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
+name = "xkeysym"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
+
+[[package]]
 name = "xmlwriter"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2689,7 +2696,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "zerocopy"

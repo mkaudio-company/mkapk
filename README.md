@@ -256,9 +256,9 @@ Every plugin format has been checked against its real, official host-vendor vali
 
 Getting each of these to pass surfaced and fixed real bugs, not hypothetical ones — e.g. AU's manufacturer OSType needing a non-lowercase character, a `<string>`/`<integer>` Info.plist type mismatch that silently deregistered the whole component, a real render crash from an unhandled null `AudioBuffer.mData`, VST3's mandatory `IProcessContextRequirements` (added in 3.7), and the AAX SDK CMake gaps described above.
 
-These results are for the code after 0.2.0 (see [Unreleased](#unreleased)), on macOS. In 0.2.0 and before, the Audio Unit failed `auval`, because it had no `ClassInfo` and `PresentPreset`.
+These results are for 0.3.0, on macOS. In 0.2.0 and before, the Audio Unit failed `auval`, because it had no `ClassInfo` and `PresentPreset`.
 
-## Unreleased
+## Changes in 0.3.0
 
 - **License**: MIT instead of GPL-3.0.
 - **Audio Unit**: hosts can save and restore the plugin's settings (`ClassInfo`) and name the current preset (`PresentPreset`). `auval` now passes.
