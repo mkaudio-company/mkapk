@@ -256,9 +256,9 @@ Every plugin format has been checked against its real, official host-vendor vali
 
 Getting each of these to pass surfaced and fixed real bugs, not hypothetical ones — e.g. AU's manufacturer OSType needing a non-lowercase character, a `<string>`/`<integer>` Info.plist type mismatch that silently deregistered the whole component, a real render crash from an unhandled null `AudioBuffer.mData`, VST3's mandatory `IProcessContextRequirements` (added in 3.7), and the AAX SDK CMake gaps described above.
 
-These results predate the changes below, so re-run the validators before a release.
+These results are from 0.1.1; the validators have not been re-run on 0.2.0.
 
-## Unreleased changes
+## Changes in 0.2.0
 
 Behavior and API changes since 0.1.1:
 
