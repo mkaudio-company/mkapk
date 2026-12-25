@@ -272,6 +272,9 @@ fn run_real_validator(
         bundle_path.display()
     );
     let run_output = Command::new(&harness_binary)
+        // Avid's Ruby scripts crash on non-ASCII text in an ASCII locale.
+        .env("LC_ALL", "en_US.UTF-8")
+        .env("LANG", "en_US.UTF-8")
         .arg(bundle_path)
         .stdin(std::process::Stdio::null())
         .output()

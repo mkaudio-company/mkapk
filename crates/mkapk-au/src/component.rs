@@ -22,8 +22,11 @@
 //! `aufx` (see `plugins/gain/src/bin/au_info.rs`), since real hosts only
 //! ever route MIDI to a Music Effect/Music Device component.
 //!
+//! Session state (`ClassInfo`) holds the value of every parameter, see
+//! `preset.rs`.
+//!
 //! Not implemented (spec-legal to omit; hosts fall back to defaults/ignore):
-//! factory presets, class-info (session state) persistence.
+//! factory presets.
 //!
 //! **Verified against Apple's real `auval`** (not just reviewed against
 //! headers): several real bugs were found and fixed this way that would
@@ -58,12 +61,16 @@ use std::mem;
 use std::path::Path;
 use std::sync::Arc;
 
+use core_foundation::base::TCFType;
+use core_foundation::string::{CFString, CFStringRef};
 use mkapk_core::{EventResponse, MouseEvent, PointerEvent, Sizef};
 use mkapk_host::{
     ChannelBuffers, EditorHost, LockFreeParameterGateway, MidiEventQueue, MidiMessage,
     NormalizedValue, ParameterGateway, ParameterId, ParameterInfo, ParentWindowHandle, PeakMeter,
     PluginEditor, Processor, SizeConstraints, apply_pending_midi, apply_pending_parameters,
 };
+
+use crate::preset::{ComponentCodes, UNTITLED, create_class_info, read_class_info};
 
 /// A custom, non-Apple-reserved property ID (Apple's own IDs top out in the
 /// low hundreds; developer-private IDs conventionally start at 64000) used
@@ -115,9 +122,60 @@ struct AuState {
     /// `MusicDeviceMIDIEvent` from the same thread as `Render`.
     midi_queue: Option<MidiEventQueue>,
     au_instance: au_sys::AudioUnit,
+    /// The name of the preset that the user or host chose last
+    preset_name: String,
 }
 
 impl AuState {
+    /// The codes that this component is registered with
+    fn component_codes(&self) -> ComponentCodes {
+        let mut description: au_sys::AudioComponentDescription = unsafe { mem::zeroed() };
+        if !self.au_instance.is_null() {
+            unsafe {
+                let component = AudioComponentInstanceGetComponent(self.au_instance);
+                AudioComponentGetDescription(component, &mut description);
+            }
+        }
+        [
+            description.componentType,
+            description.componentSubType,
+            description.componentManufacturer,
+        ]
+    }
+
+    fn class_info(&self) -> *const c_void {
+        let values: Vec<(u32, f32)> = self
+            .parameters
+            .iter()
+            .filter_map(|param| {
+                let value = self.gateway.get_normalized(param.id)?;
+                Some((param.id.0, value.get() as f32))
+            })
+            .collect();
+        create_class_info(self.component_codes(), &self.preset_name, &values) as *const c_void
+    }
+
+    /// Restores what `class_info` gave. Parameters that it does not have keep
+    /// their value, and those that this version does not know are ignored.
+    ///
+    /// # Safety
+    /// `class_info` must be null or a valid Core Foundation object.
+    unsafe fn restore_class_info(&mut self, class_info: *const c_void) -> bool {
+        let Some((name, values)) = (unsafe { read_class_info(class_info, self.component_codes()) })
+        else {
+            return false;
+        };
+        for (id, value) in values {
+            let id = ParameterId(id);
+            if self.has_parameter(id) && value.is_finite() {
+                self.gateway
+                    .set_normalized(id, NormalizedValue::new(value.into()));
+            }
+        }
+        self.preset_name = name;
+        true
+    }
+
     fn has_parameter(&self, id: ParameterId) -> bool {
         self.parameters.iter().any(|param| param.id == id)
     }
@@ -360,6 +418,13 @@ unsafe extern "C" {
         in_number_frames: au_sys::UInt32,
         io_data: *mut au_sys::AudioBufferList,
     ) -> au_sys::OSStatus;
+
+    fn AudioComponentInstanceGetComponent(instance: au_sys::AudioUnit) -> *mut c_void;
+
+    fn AudioComponentGetDescription(
+        component: *mut c_void,
+        out_description: *mut au_sys::AudioComponentDescription,
+    ) -> au_sys::OSStatus;
 }
 
 /// `kAudioUnitProperty_ScheduleParameters`'s event type. Not in `au-sys`;
@@ -582,6 +647,12 @@ unsafe extern "C" fn au_get_property_info(
         au_sys::kAudioUnitProperty_BypassEffect if in_scope == au_sys::kAudioUnitScope_Global => {
             (mem::size_of::<u32>(), true)
         }
+        au_sys::kAudioUnitProperty_ClassInfo if in_scope == au_sys::kAudioUnitScope_Global => {
+            (mem::size_of::<*const c_void>(), true)
+        }
+        au_sys::kAudioUnitProperty_PresentPreset if in_scope == au_sys::kAudioUnitScope_Global => {
+            (mem::size_of::<au_sys::AUPreset>(), true)
+        }
         au_sys::kAudioUnitProperty_CocoaUI => (mem::size_of::<au_sys::AUCocoaViewInfo>(), false),
         au_sys::kAudioUnitProperty_SetRenderCallback => {
             (mem::size_of::<au_sys::AURenderCallbackStruct>(), true)
@@ -680,6 +751,26 @@ unsafe extern "C" fn au_get_property(
             unsafe { write_property(out_data, io_data_size, &bypassed) };
             au_sys::noErr
         }
+        // The host releases the objects that these two return.
+        au_sys::kAudioUnitProperty_ClassInfo if in_scope == au_sys::kAudioUnitScope_Global => {
+            if (unsafe { *io_data_size } as usize) < mem::size_of::<*const c_void>() {
+                return au_sys::kAudioUnitErr_InvalidPropertyValue;
+            }
+            unsafe { write_property(out_data, io_data_size, &state.class_info()) };
+            au_sys::noErr
+        }
+        au_sys::kAudioUnitProperty_PresentPreset if in_scope == au_sys::kAudioUnitScope_Global => {
+            if (unsafe { *io_data_size } as usize) < mem::size_of::<au_sys::AUPreset>() {
+                return au_sys::kAudioUnitErr_InvalidPropertyValue;
+            }
+            // Negative numbers stand for presets of the user.
+            let preset = au_sys::AUPreset {
+                presetNumber: -1,
+                presetName: unsafe { au_sys::cf_string_create(&state.preset_name) },
+            };
+            unsafe { write_property(out_data, io_data_size, &preset) };
+            au_sys::noErr
+        }
         au_sys::kAudioUnitProperty_CocoaUI => {
             let info = build_cocoa_view_info();
             unsafe { write_property(out_data, io_data_size, &info) };
@@ -761,6 +852,35 @@ unsafe extern "C" fn au_set_property(
                 return au_sys::kAudioUnitErr_InvalidPropertyValue;
             }
             state.bypassed = unsafe { *(in_data as *const u32) } != 0;
+            state.notify_property_changed(in_id, in_scope, in_element);
+            au_sys::noErr
+        }
+        au_sys::kAudioUnitProperty_ClassInfo if in_scope == au_sys::kAudioUnitScope_Global => {
+            if in_data.is_null() || (in_data_size as usize) < mem::size_of::<*const c_void>() {
+                return au_sys::kAudioUnitErr_InvalidPropertyValue;
+            }
+            if !unsafe { state.restore_class_info(*(in_data as *const *const c_void)) } {
+                return au_sys::kAudioUnitErr_InvalidPropertyValue;
+            }
+            state.notify_property_changed(in_id, in_scope, in_element);
+            state.notify_property_changed(
+                au_sys::kAudioUnitProperty_PresentPreset,
+                in_scope,
+                in_element,
+            );
+            au_sys::noErr
+        }
+        au_sys::kAudioUnitProperty_PresentPreset if in_scope == au_sys::kAudioUnitScope_Global => {
+            if in_data.is_null() || (in_data_size as usize) < mem::size_of::<au_sys::AUPreset>() {
+                return au_sys::kAudioUnitErr_InvalidPropertyValue;
+            }
+            let preset = unsafe { &*(in_data as *const au_sys::AUPreset) };
+            // There are no factory presets, which have numbers from 0 on.
+            if preset.presetNumber >= 0 || preset.presetName.is_null() {
+                return au_sys::kAudioUnitErr_InvalidPropertyValue;
+            }
+            let name = unsafe { CFString::wrap_under_get_rule(preset.presetName as CFStringRef) };
+            state.preset_name = name.to_string();
             state.notify_property_changed(in_id, in_scope, in_element);
             au_sys::noErr
         }
@@ -1305,6 +1425,7 @@ where
         render_notifies: Vec::new(),
         midi_queue,
         au_instance: std::ptr::null_mut(),
+        preset_name: UNTITLED.to_string(),
     };
 
     let instance = Box::new(AuInstance {
@@ -1734,6 +1855,70 @@ mod tests {
                 au_sys::kAudioUnitErr_InvalidParameter
             );
             au_close(instance);
+        }
+    }
+
+    #[test]
+    fn class_info_restores_parameters_in_another_instance() {
+        unsafe {
+            let global = au_sys::kAudioUnitScope_Global;
+            let class_info_id = au_sys::kAudioUnitProperty_ClassInfo;
+            let preset_id = au_sys::kAudioUnitProperty_PresentPreset;
+            let saved = test_instance(|_, _| Box::new(NoOpEditor));
+            au_set_parameter(saved, GAIN_PARAM.0, global, 0, 0.25, 0);
+            let name = CFString::new("Quiet");
+            let mut preset = au_sys::AUPreset {
+                presetNumber: -1,
+                presetName: name.as_concrete_TypeRef() as *mut _,
+            };
+            let mut preset_size = mem::size_of::<au_sys::AUPreset>() as u32;
+            let set_preset = |preset: &au_sys::AUPreset| {
+                let data = preset as *const _ as *const c_void;
+                au_set_property(saved, preset_id, global, 0, data, preset_size)
+            };
+            assert_eq!(set_preset(&preset), au_sys::noErr);
+            preset.presetNumber = 0;
+            assert_eq!(
+                set_preset(&preset),
+                au_sys::kAudioUnitErr_InvalidPropertyValue
+            );
+
+            let mut class_info: *mut c_void = std::ptr::null_mut();
+            let mut size = mem::size_of::<*mut c_void>() as u32;
+            let out = &mut class_info as *mut _ as *mut c_void;
+            let status = au_get_property(saved, class_info_id, global, 0, out, &mut size);
+            assert_eq!(status, au_sys::noErr);
+            assert!(!class_info.is_null());
+            au_close(saved);
+
+            let restored = test_instance(|_, _| Box::new(NoOpEditor));
+            let data = &class_info as *const _ as *const c_void;
+            assert_eq!(
+                au_set_property(restored, class_info_id, global, 0, data, size),
+                au_sys::noErr
+            );
+            au_sys::cf_release(class_info);
+            // Hosts also restore before they initialize.
+            assert_eq!(au_initialize(restored), au_sys::noErr);
+            let mut value = 0.0_f32;
+            au_get_parameter(restored, GAIN_PARAM.0, global, 0, &mut value);
+            assert_eq!(value, 0.25);
+
+            let out = &mut preset as *mut _ as *mut c_void;
+            au_get_property(restored, preset_id, global, 0, out, &mut preset_size);
+            let name = CFString::wrap_under_create_rule(preset.presetName as CFStringRef);
+            assert_eq!(
+                (preset.presetNumber, name.to_string().as_str()),
+                (-1, "Quiet")
+            );
+
+            let null: *const c_void = std::ptr::null();
+            let data = &null as *const _ as *const c_void;
+            assert_eq!(
+                au_set_property(restored, class_info_id, global, 0, data, size),
+                au_sys::kAudioUnitErr_InvalidPropertyValue
+            );
+            au_close(restored);
         }
     }
 

@@ -2,7 +2,7 @@
 
 A cross-platform audio plugin build and packaging system for Rust: write **one processor (DSP) file and one UI file**, and build/bundle it as a Standalone app, VST3, AUv2, and AAX plugin on Windows and macOS.
 
-> **Status**: Active development — all core subsystems implemented and passing tests on macOS. Every plugin format (VST3, AUv2, AAX) has been validated against its real, official host-vendor validator (Steinberg's `validator`, Apple's `auval`, Avid's `AAXValidator.framework`), not just unit tests — see [Real validator testing](#real-validator-testing). VST3 was recently rewritten to a real C++ shim against Steinberg's own (now MIT-licensed) SDK, replacing a pure-Rust third-party binding; re-validated at 47/47 against Steinberg's `validator` after the rewrite. Windows-specific runtime validation is pending a Windows CI runner.
+> **Status**: Active development — all core subsystems implemented and passing tests on macOS. Every plugin format (VST3, AUv2, AAX) has been validated against its real, official host-vendor validator (Steinberg's `validator`, Apple's `auval`, Avid's `AAXValidator.framework`), not just unit tests — see [Real validator testing](#real-validator-testing). VST3 was recently rewritten to a real C++ shim against Steinberg's own (now MIT-licensed) SDK, replacing a pure-Rust third-party binding; re-validated at 47/47 against Steinberg's `validator` after the rewrite. On Windows, CI builds the workspace and runs its tests; the editors have not been tried in a Windows host yet.
 
 ## Overview
 
@@ -26,7 +26,7 @@ Underneath the single project, this workspace also provides the platform-agnosti
 | Single project → 4 formats | Implemented | `plugins/gain`: one `Processor` + one `PluginEditor`, four real entry points |
 | Standalone host | Implemented | Real duplex audio I/O (`cpal`), input+output device picker on macOS |
 | VST3 entry point | Implemented & validated | Real `IPluginFactory`/`IComponent`/`IAudioProcessor`/`IEditController`/`IPlugView` via a generic C++ shim (`crates/mkapk-vst3/cpp/`) against the vendored, MIT-licensed Steinberg VST3 SDK — see [VST3 architecture](#vst3-architecture-generic-c-shim--rust-processor); 47/47 on Steinberg's own `validator` |
-| AUv2 entry point | Implemented & validated | Real `AudioComponentPlugInInterface` (hand-written dispatch over `au-sys` bindings) + `AUCocoaUIBase` custom UI, no SDK needed; passes Apple's `auval` |
+| AUv2 entry point | Implemented & validated | Real `AudioComponentPlugInInterface` (hand-written dispatch over `au-sys` bindings) + `AUCocoaUIBase` custom UI, no SDK needed; passes Apple's `auval`; session state is saved and restored |
 | AAX entry point | Implemented & validated | Real `AAX_CEffectParameters`/`AAX_CMain` via a generic C++ shim (gated by `AAX_SDK_PATH`); 6/6 on Avid's own `AAXValidator.framework` |
 | Real MIDI (automation + instruments) | Implemented & validated | `Processor::handle_midi` wired to real MIDI across all 4 formats -- see [MIDI support](#midi-support) |
 | `cargo xtask new-plugin` scaffolding | Implemented | Generates a new `plugins/<slug>` crate from `plugins/gain`'s template, fresh CIDs/FourCCs, trimmed to the formats you pick |
@@ -251,12 +251,19 @@ Every plugin format has been checked against its real, official host-vendor vali
 | Format | Validator | Result |
 |--------|-----------|--------|
 | VST3 | Steinberg's own `validator` (built from `vst3sdk` source) | 47/47 tests pass |
-| AUv2 | Apple's `auval` | Passes (session-state persistence — `ClassInfo`/`PresentPreset` — is deliberately out of scope) |
+| AUv2 | Apple's `auval` | Passes, without warnings |
 | AAX | Avid's `AAXValidator.framework` C API (`test.data_model`, `.load_unload`, `.parameters`, `.parameter_traversal.linear`, `.page_table.load`, `.describe_validation`) | 6/6 tests pass |
 
 Getting each of these to pass surfaced and fixed real bugs, not hypothetical ones — e.g. AU's manufacturer OSType needing a non-lowercase character, a `<string>`/`<integer>` Info.plist type mismatch that silently deregistered the whole component, a real render crash from an unhandled null `AudioBuffer.mData`, VST3's mandatory `IProcessContextRequirements` (added in 3.7), and the AAX SDK CMake gaps described above.
 
-These results are from 0.1.1; the validators have not been re-run on 0.2.0.
+These results are for the code after 0.2.0 (see [Unreleased](#unreleased)), on macOS. In 0.2.0 and before, the Audio Unit failed `auval`, because it had no `ClassInfo` and `PresentPreset`.
+
+## Unreleased
+
+- **License**: MIT instead of GPL-3.0.
+- **Audio Unit**: hosts can save and restore the plugin's settings (`ClassInfo`) and name the current preset (`PresentPreset`). `auval` now passes.
+- **Gain example**: the editor has its slider, knob, peak meter and logo again, instead of an empty panel.
+- **`bundle-aax`**: Avid's validator is run with a UTF-8 locale, without which one of its tests crashes.
 
 ## Changes in 0.2.0
 
@@ -306,14 +313,9 @@ VST3 builds are gated by the `vst3` feature and its vendored SDK submodules bein
 
 ## License
 
-This project is dual-licensed:
+MIT, see [LICENSE](LICENSE). Versions up to 0.2.0 were published under GPL-3.0.
 
-- **GPL-3.0** (see `LICENSE`) — free to use, modify, and distribute under the terms of the GNU General Public License v3, including the copyleft/source-disclosure obligations that come with it.
-- **Commercial license** — for anyone who wants to ship mkapk-based plugins without GPL's copyleft obligations (e.g. as part of closed-source software). Contact `minjaekim@mkaudio.company` for commercial terms.
-
-Every crate in this workspace inherits `license = "GPL-3.0-only"` from `[workspace.package]`; the commercial alternative above is a separate agreement outside of what Cargo/crates.io metadata can express.
-
-The AAX SDK (not vendored in this repo — see `AAX_SDK_PATH` above) is itself dual-licensed by Avid: a commercial agreement, or GPL v3. Since this project is GPL-3.0, using the AAX SDK under its GPL v3 option here is fully compatible.
+The VST3 SDK (vendored as git submodules) is MIT-licensed too. Avid's AAX SDK is not part of this repo and keeps its own terms: a commercial agreement with Avid, or GPL v3. An AAX plugin built with it must follow whichever you use.
 
 ### Publishing
 
