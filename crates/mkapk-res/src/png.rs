@@ -1,3 +1,5 @@
+//! PNG decoding.
+
 extern crate alloc;
 
 use crate::Resource;
@@ -38,17 +40,14 @@ impl PngImage {
         &self.rgba
     }
 
+    /// The pixels with color multiplied by alpha, rounded to nearest.
     pub fn rgba_premultiplied(&self) -> alloc::vec::Vec<u8> {
-        let mut out = alloc::vec::Vec::with_capacity(self.rgba.len());
-        for chunk in self.rgba.chunks_exact(4) {
-            let r = chunk[0];
-            let g = chunk[1];
-            let b = chunk[2];
-            let a = chunk[3];
-            out.push(((r as u16 * a as u16) / 255) as u8);
-            out.push(((g as u16 * a as u16) / 255) as u8);
-            out.push(((b as u16 * a as u16) / 255) as u8);
-            out.push(a);
+        let mut out = self.rgba.clone();
+        for pixel in out.chunks_exact_mut(4) {
+            let alpha = u16::from(pixel[3]);
+            for channel in &mut pixel[..3] {
+                *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+            }
         }
         out
     }

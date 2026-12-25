@@ -1,6 +1,7 @@
+//! Single-line text layout and drawing with CoreText.
 #![allow(unexpected_cfgs)]
 
-use mkapk_core::{Pointf, Sizef, TextLayoutId};
+use mkapk_core::{Color, Pointf, Sizef, TextLayoutId};
 
 #[cfg(target_os = "macos")]
 use core_foundation::attributed_string::CFMutableAttributedString;
@@ -8,6 +9,8 @@ use core_foundation::attributed_string::CFMutableAttributedString;
 use core_foundation::base::CFRange;
 #[cfg(target_os = "macos")]
 use core_foundation::base::TCFType;
+#[cfg(target_os = "macos")]
+use core_foundation::boolean::CFBoolean;
 #[cfg(target_os = "macos")]
 use core_foundation::string::CFString;
 #[cfg(target_os = "macos")]
@@ -17,14 +20,15 @@ use core_text::font::CTFont;
 #[cfg(target_os = "macos")]
 use core_text::line::CTLine;
 #[cfg(target_os = "macos")]
-use core_text::string_attributes::kCTFontAttributeName;
+use core_text::string_attributes::{
+    kCTFontAttributeName, kCTForegroundColorFromContextAttributeName,
+};
 
 #[cfg(target_os = "macos")]
 #[derive(Clone)]
 pub struct TextLayout {
     line: CTLine,
-    #[allow(dead_code)]
-    font: CTFont,
+    color: Color,
 }
 
 #[cfg(target_os = "macos")]
@@ -38,11 +42,25 @@ impl TextLayout {
 
         let full_range = CFRange::init(0, attr_string.char_len());
         attr_string.set_attribute(full_range, unsafe { kCTFontAttributeName }, &font);
+        attr_string.set_attribute(
+            full_range,
+            unsafe { kCTForegroundColorFromContextAttributeName },
+            &CFBoolean::true_value(),
+        );
 
         let line = CTLine::new_with_attributed_string(attr_string.as_concrete_TypeRef()
             as core_foundation::attributed_string::CFAttributedStringRef);
 
-        Self { line, font }
+        Self {
+            line,
+            color: mkapk_core::WHITE,
+        }
+    }
+
+    /// Sets the text color, which is white by default.
+    pub fn with_color(mut self, color: Color) -> Self {
+        self.color = color;
+        self
     }
 
     pub fn size(&self) -> Sizef {
@@ -54,12 +72,19 @@ impl TextLayout {
         self.line.get_typographic_bounds().ascent as f32
     }
 
+    /// Draws the text with its top-left corner at `position`, in a context
+    /// whose y axis points down (see `CoreGraphicsRenderBackend::begin`).
     pub fn draw(&self, context: &core_graphics::context::CGContext, position: Pointf) {
         context.save();
-        context.set_text_position(
+        // CoreText draws glyphs with the y axis pointing up.
+        context.translate(
             position.x as CGFloat,
             position.y as CGFloat + self.baseline() as CGFloat,
         );
+        context.scale(1.0, -1.0);
+        context.set_text_position(0.0, 0.0);
+        let (r, g, b, a) = crate::render::color_components(self.color);
+        context.set_rgb_fill_color(r, g, b, a);
         self.line.draw(context);
         context.restore();
     }
@@ -80,6 +105,10 @@ pub struct TextLayout;
 impl TextLayout {
     pub fn new(_text: &str, _font_size: f32) -> Self {
         Self
+    }
+
+    pub fn with_color(self, _color: Color) -> Self {
+        self
     }
 
     pub fn size(&self) -> Sizef {

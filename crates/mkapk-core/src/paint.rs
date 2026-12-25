@@ -1,3 +1,4 @@
+//! Paint commands recorded by widgets and replayed by a platform backend.
 use alloc::vec::Vec;
 
 use crate::{Color, Pointf, Rectf, Sizef};
@@ -110,6 +111,19 @@ impl CommandList {
 
     pub fn iter(&self) -> core::slice::Iter<'_, PaintCommand> {
         self.commands.iter()
+    }
+}
+
+impl Clone for CommandList {
+    fn clone(&self) -> Self {
+        Self {
+            commands: self.commands.clone(),
+        }
+    }
+
+    /// Reuses the existing allocation, unlike a derived `clone_from`.
+    fn clone_from(&mut self, source: &Self) {
+        self.commands.clone_from(&source.commands);
     }
 }
 

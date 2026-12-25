@@ -3,12 +3,15 @@
 use mkapk_core::{GpuContext, MetalContext, Sizef};
 
 #[cfg(target_os = "macos")]
-use objc::runtime::{Object, YES};
+use objc::{
+    rc::StrongPtr,
+    runtime::{BOOL, Object, YES},
+};
 
 /// Render a custom GPU surface into an `NSView` using a `CAMetalLayer` backing.
 ///
-/// This configures the view with a `CAMetalLayer`, creates the default Metal
-/// device and a command queue, then calls `callback` with a
+/// This configures the view with a `CAMetalLayer` on the default Metal device
+/// (both are kept for later calls, as is the command queue), then calls `callback` with a
 /// [`GpuContext::Metal`]. The callback is responsible for encoding and
 /// committing its own command buffer; a convenience helper
 /// [`clear_to_color`] is provided for simple clears.
@@ -26,30 +29,24 @@ pub fn render_gpu_surface_to_view(
         let view = view as *mut Object;
         let _: () = msg_send![view, setWantsLayer: YES];
 
+        let (device, queue) = METAL.with(|metal| metal.clone())?;
+
+        // Keep the layer (and its drawables) of the previous frame.
         let metal_layer_class = objc::runtime::Class::get("CAMetalLayer")?;
-        let metal_layer: *mut Object = msg_send![metal_layer_class, layer];
-        if metal_layer.is_null() {
-            return None;
+        let mut metal_layer: *mut Object = msg_send![view, layer];
+        let is_metal_layer: BOOL = msg_send![metal_layer, isKindOfClass: metal_layer_class];
+        if is_metal_layer != YES {
+            metal_layer = msg_send![metal_layer_class, layer];
+            if metal_layer.is_null() {
+                return None;
+            }
+            let _: () = msg_send![metal_layer, setDevice: *device];
+            let _: () = msg_send![view, setLayer: metal_layer];
         }
-        // `+layer` returns an autoreleased object; retain it for the callback.
-        let metal_layer: *mut Object = msg_send![metal_layer, retain];
-
-        let device = mtl_create_system_default_device()?;
-        if device.is_null() {
-            return None;
-        }
-
-        let queue: *mut Object = msg_send![device, newCommandQueue];
-        if queue.is_null() {
-            return None;
-        }
-
-        let _: () = msg_send![metal_layer, setDevice: device];
-        let _: () = msg_send![view, setLayer: metal_layer];
 
         let mut ctx = GpuContext::Metal(MetalContext {
-            device: device as *mut core::ffi::c_void,
-            command_queue: queue as *mut core::ffi::c_void,
+            device: *device as *mut core::ffi::c_void,
+            command_queue: *queue as *mut core::ffi::c_void,
             layer: metal_layer as *mut core::ffi::c_void,
         });
 
@@ -113,13 +110,27 @@ pub fn clear_to_color(context: &MetalContext, red: f64, green: f64, blue: f64, a
 }
 
 #[cfg(target_os = "macos")]
-unsafe fn mtl_create_system_default_device() -> Option<*mut Object> {
+thread_local! {
+    /// The default device and a command queue on it: both are expensive to
+    /// create and meant to be reused for every frame.
+    static METAL: Option<(StrongPtr, StrongPtr)> = unsafe { create_device_and_queue() };
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn create_device_and_queue() -> Option<(StrongPtr, StrongPtr)> {
     #[link(name = "Metal", kind = "framework")]
     unsafe extern "C" {
         fn MTLCreateSystemDefaultDevice() -> *mut Object;
     }
     let device = unsafe { MTLCreateSystemDefaultDevice() };
-    if device.is_null() { None } else { Some(device) }
+    if device.is_null() {
+        return None;
+    }
+    unsafe {
+        let device = StrongPtr::new(device);
+        let queue: *mut Object = msg_send![*device, newCommandQueue];
+        (!queue.is_null()).then(|| (device, StrongPtr::new(queue)))
+    }
 }
 
 #[cfg(not(target_os = "macos"))]

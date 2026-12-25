@@ -1,3 +1,4 @@
+//! Row and column layout of the widget tree.
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
@@ -8,6 +9,24 @@ pub enum LayoutDirection {
     #[default]
     Column,
     Row,
+}
+
+impl LayoutDirection {
+    /// Splits `size` into its extents along and across this direction.
+    fn split(self, size: Sizef) -> (f32, f32) {
+        match self {
+            LayoutDirection::Column => (size.height, size.width),
+            LayoutDirection::Row => (size.width, size.height),
+        }
+    }
+
+    /// The reverse of [`LayoutDirection::split`].
+    fn join(self, main: f32, cross: f32) -> Sizef {
+        match self {
+            LayoutDirection::Column => Sizef::new(cross, main),
+            LayoutDirection::Row => Sizef::new(main, cross),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -108,9 +127,8 @@ impl LayoutEngine {
 
         for &child in tree.children_of(id) {
             let child_node = self.nodes.get(&child).copied().unwrap_or_default();
-            let child_constraints =
-                derive_child_constraints(node.direction, size, node.padding, child_node.margin);
-            self.measure(child, tree, child_constraints, measured);
+            let constraints = child_constraints(size, node.padding, child_node.margin);
+            self.measure(child, tree, constraints, measured);
         }
     }
 
@@ -140,142 +158,75 @@ impl LayoutEngine {
             (final_size.height - node.padding.vertical()).max(0.0),
         );
 
-        let children: Vec<WidgetId> = tree.children_of(id).to_vec();
-        match node.direction {
-            LayoutDirection::Row => {
-                self.arrange_row(
-                    &children,
-                    tree,
-                    measured,
-                    content_origin,
-                    content_size,
-                    result,
-                );
-            }
-            LayoutDirection::Column => {
-                self.arrange_column(
-                    &children,
-                    tree,
-                    measured,
-                    content_origin,
-                    content_size,
-                    result,
-                );
-            }
-        }
+        self.arrange_children(
+            tree.children_of(id),
+            node.direction,
+            tree,
+            measured,
+            content_origin,
+            content_size,
+            result,
+        );
     }
 
-    fn arrange_row(
+    /// Places `children` one after another along `direction` (the main axis)
+    /// and aligns each of them across it.
+    #[allow(clippy::too_many_arguments)]
+    fn arrange_children(
         &self,
         children: &[WidgetId],
+        direction: LayoutDirection,
         tree: &Tree,
         measured: &BTreeMap<WidgetId, Sizef>,
         content_origin: Pointf,
         content_size: Sizef,
         result: &mut LayoutResult,
     ) {
-        let available_main = content_size.width;
+        let (available_main, available_cross) = direction.split(content_size);
         let mut total_main = 0.0;
         let mut total_flex = 0.0;
         let mut infos = Vec::with_capacity(children.len());
 
         for &child in children {
             let node = self.nodes.get(&child).copied().unwrap_or_default();
-            let measured_size = *measured.get(&child).unwrap_or(&Sizef::default());
-            total_main += measured_size.width + node.margin.horizontal();
+            let size = direction.split(measured.get(&child).copied().unwrap_or_default());
+            let margins =
+                direction.split(Sizef::new(node.margin.horizontal(), node.margin.vertical()));
+            total_main += size.0 + margins.0;
             total_flex += node.flex_grow;
-            infos.push((child, node, measured_size));
+            infos.push((child, node, size, margins));
         }
 
         let remaining = (available_main - total_main).max(0.0);
-        let mut x = content_origin.x;
+        let mut position = 0.0;
 
-        for (child, node, measured_size) in infos {
-            let allocated_width = if total_flex > 0.0 && node.flex_grow > 0.0 {
-                measured_size.width + remaining * (node.flex_grow / total_flex)
+        for (child, node, (main, cross), (main_margin, cross_margin)) in infos {
+            let main = if total_flex > 0.0 && node.flex_grow > 0.0 {
+                main + remaining * (node.flex_grow / total_flex)
             } else {
-                measured_size.width
+                main
             };
 
-            let available_cross = (content_size.height - node.margin.vertical()).max(0.0);
-            let allocated_height = match node.alignment {
+            let available_cross = (available_cross - cross_margin).max(0.0);
+            let cross = match node.alignment {
                 Alignment::Stretch => available_cross,
-                _ => measured_size.height.min(available_cross),
+                _ => cross.min(available_cross),
+            };
+            let cross_offset = match node.alignment {
+                Alignment::Start | Alignment::Stretch => 0.0,
+                Alignment::Center => (available_cross - cross) / 2.0,
+                Alignment::End => available_cross - cross,
             };
 
-            let y_offset = match node.alignment {
-                Alignment::Start => 0.0,
-                Alignment::Center => (available_cross - allocated_height) / 2.0,
-                Alignment::End => available_cross - allocated_height,
-                Alignment::Stretch => 0.0,
-            };
-
-            let child_origin = Pointf::new(
-                x + node.margin.left,
-                content_origin.y + node.margin.top + y_offset,
+            let offset = direction.join(position, cross_offset);
+            let origin = Pointf::new(
+                content_origin.x + node.margin.left + offset.width,
+                content_origin.y + node.margin.top + offset.height,
             );
-            let child_size = Sizef::new(allocated_width, allocated_height);
+            let size = direction.join(main, cross);
+            self.arrange_node(child, tree, measured, origin, size, result);
 
-            self.arrange_node(child, tree, measured, child_origin, child_size, result);
-
-            x += allocated_width + node.margin.horizontal();
-        }
-    }
-
-    fn arrange_column(
-        &self,
-        children: &[WidgetId],
-        tree: &Tree,
-        measured: &BTreeMap<WidgetId, Sizef>,
-        content_origin: Pointf,
-        content_size: Sizef,
-        result: &mut LayoutResult,
-    ) {
-        let available_main = content_size.height;
-        let mut total_main = 0.0;
-        let mut total_flex = 0.0;
-        let mut infos = Vec::with_capacity(children.len());
-
-        for &child in children {
-            let node = self.nodes.get(&child).copied().unwrap_or_default();
-            let measured_size = *measured.get(&child).unwrap_or(&Sizef::default());
-            total_main += measured_size.height + node.margin.vertical();
-            total_flex += node.flex_grow;
-            infos.push((child, node, measured_size));
-        }
-
-        let remaining = (available_main - total_main).max(0.0);
-        let mut y = content_origin.y;
-
-        for (child, node, measured_size) in infos {
-            let allocated_height = if total_flex > 0.0 && node.flex_grow > 0.0 {
-                measured_size.height + remaining * (node.flex_grow / total_flex)
-            } else {
-                measured_size.height
-            };
-
-            let available_cross = (content_size.width - node.margin.horizontal()).max(0.0);
-            let allocated_width = match node.alignment {
-                Alignment::Stretch => available_cross,
-                _ => measured_size.width.min(available_cross),
-            };
-
-            let x_offset = match node.alignment {
-                Alignment::Start => 0.0,
-                Alignment::Center => (available_cross - allocated_width) / 2.0,
-                Alignment::End => available_cross - allocated_width,
-                Alignment::Stretch => 0.0,
-            };
-
-            let child_origin = Pointf::new(
-                content_origin.x + node.margin.left + x_offset,
-                y + node.margin.top,
-            );
-            let child_size = Sizef::new(allocated_width, allocated_height);
-
-            self.arrange_node(child, tree, measured, child_origin, child_size, result);
-
-            y += allocated_height + node.margin.vertical();
+            position += main + main_margin;
         }
     }
 }
@@ -292,36 +243,20 @@ impl LayoutResult {
 
 fn intersect_constraints(a: LayoutConstraints, b: LayoutConstraints) -> LayoutConstraints {
     LayoutConstraints {
-        min_width: max_option(a.min_width, b.min_width),
-        max_width: min_option(a.max_width, b.max_width),
-        min_height: max_option(a.min_height, b.min_height),
-        max_height: min_option(a.max_height, b.max_height),
+        min_width: combine(a.min_width, b.min_width, f32::max),
+        max_width: combine(a.max_width, b.max_width, f32::min),
+        min_height: combine(a.min_height, b.min_height, f32::max),
+        max_height: combine(a.max_height, b.max_height, f32::min),
     }
 }
 
-fn derive_child_constraints(
-    direction: LayoutDirection,
-    parent_size: Sizef,
-    padding: Insetsf,
-    margin: Insetsf,
-) -> LayoutConstraints {
+fn child_constraints(parent_size: Sizef, padding: Insetsf, margin: Insetsf) -> LayoutConstraints {
     let content_width = (parent_size.width - padding.horizontal()).max(0.0);
     let content_height = (parent_size.height - padding.vertical()).max(0.0);
-
-    match direction {
-        LayoutDirection::Row => LayoutConstraints {
-            min_width: None,
-            max_width: Some((content_width - margin.horizontal()).max(0.0)),
-            min_height: None,
-            max_height: Some((content_height - margin.vertical()).max(0.0)),
-        },
-        LayoutDirection::Column => LayoutConstraints {
-            min_width: None,
-            max_width: Some((content_width - margin.horizontal()).max(0.0)),
-            min_height: None,
-            max_height: Some((content_height - margin.vertical()).max(0.0)),
-        },
-    }
+    LayoutConstraints::loose(Sizef::new(
+        (content_width - margin.horizontal()).max(0.0),
+        (content_height - margin.vertical()).max(0.0),
+    ))
 }
 
 fn clamp_size(size: Sizef, constraints: LayoutConstraints) -> Sizef {
@@ -346,21 +281,10 @@ fn clamp_value(value: f32, min: Option<f32>, max: Option<f32>) -> f32 {
     result
 }
 
-fn max_option(a: Option<f32>, b: Option<f32>) -> Option<f32> {
+fn combine(a: Option<f32>, b: Option<f32>, pick: fn(f32, f32) -> f32) -> Option<f32> {
     match (a, b) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
-}
-
-fn min_option(a: Option<f32>, b: Option<f32>) -> Option<f32> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
+        (Some(a), Some(b)) => Some(pick(a, b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -396,15 +320,6 @@ mod tests {
         }
     }
 
-    fn fixed_constraints(width: f32, height: f32) -> LayoutConstraints {
-        LayoutConstraints {
-            min_width: Some(width),
-            max_width: Some(width),
-            min_height: Some(height),
-            max_height: Some(height),
-        }
-    }
-
     #[test]
     fn single_widget_matches_constraints() {
         let mut tree = Tree::new();
@@ -412,7 +327,8 @@ mod tests {
         let id = widget.id();
         tree.insert(Box::new(widget), None);
 
-        let result = LayoutEngine::new().compute(&tree, fixed_constraints(100.0, 80.0));
+        let result =
+            LayoutEngine::new().compute(&tree, LayoutConstraints::tight(Sizef::new(100.0, 80.0)));
         let box_ = result.get(id).unwrap();
 
         assert_eq!(box_.origin, Pointf::zero());
@@ -445,7 +361,7 @@ mod tests {
             ..LayoutNode::default()
         });
 
-        let result = engine.compute(&tree, fixed_constraints(300.0, 100.0));
+        let result = engine.compute(&tree, LayoutConstraints::tight(Sizef::new(300.0, 100.0)));
 
         assert_eq!(result.get(root).unwrap().size, Sizef::new(300.0, 100.0));
 
@@ -494,7 +410,7 @@ mod tests {
                 ..LayoutNode::default()
             });
 
-        let result = engine.compute(&tree, fixed_constraints(300.0, 100.0));
+        let result = engine.compute(&tree, LayoutConstraints::tight(Sizef::new(300.0, 100.0)));
 
         let a_box = result.get(a_id).unwrap();
         let b_box = result.get(b_id).unwrap();
@@ -533,7 +449,7 @@ mod tests {
                 ..LayoutNode::default()
             });
 
-        let result = engine.compute(&tree, fixed_constraints(200.0, 200.0));
+        let result = engine.compute(&tree, LayoutConstraints::tight(Sizef::new(200.0, 200.0)));
 
         let child_box = result.get(child_id).unwrap();
         assert_eq!(child_box.origin, Pointf::new(15.0, 15.0));
@@ -564,7 +480,7 @@ mod tests {
                 ..LayoutNode::default()
             });
 
-        let result = engine.compute(&tree, fixed_constraints(300.0, 100.0));
+        let result = engine.compute(&tree, LayoutConstraints::tight(Sizef::new(300.0, 100.0)));
 
         let child_box = result.get(child_id).unwrap();
         assert_eq!(child_box.origin.x, 0.0);

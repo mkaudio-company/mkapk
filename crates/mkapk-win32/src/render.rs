@@ -113,7 +113,7 @@ impl<'a> D2DRenderBackend<'a> {
         color: Color,
     ) {
         unsafe {
-            let [r, g, b, a] = color.to_premultiplied_f32();
+            let [r, g, b, a] = color.to_f32();
             self.solid_brush.SetColor(&D2D1_COLOR_F { r, g, b, a });
             self.context.DrawTextLayout(
                 Vector2 {
@@ -345,7 +345,7 @@ impl<'a> D2DRenderBackend<'a> {
         self.gradient_stop_buffer.clear();
         self.gradient_stop_buffer.reserve(stops.len());
         for stop in stops {
-            let [r, g, b, a] = stop.color.to_premultiplied_f32();
+            let [r, g, b, a] = stop.color.to_f32();
             self.gradient_stop_buffer.push(D2D1_GRADIENT_STOP {
                 position: stop.position,
                 color: D2D1_COLOR_F { r, g, b, a },
@@ -488,9 +488,10 @@ pub(crate) unsafe fn create_swap_chain(
     dxgi_factory.CreateSwapChainForHwnd(d3d_device, hwnd, &desc, None, None)
 }
 
+/// Direct2D brushes and gradient stops take straight, not premultiplied, alpha.
 #[cfg(target_os = "windows")]
 fn color_to_d2d(color: Color) -> D2D1_COLOR_F {
-    let [r, g, b, a] = color.to_premultiplied_f32();
+    let [r, g, b, a] = color.to_f32();
     D2D1_COLOR_F { r, g, b, a }
 }
 
@@ -511,17 +512,7 @@ pub fn render_to_hwnd(
     scale: f32,
     commands: &CommandList,
 ) -> Option<()> {
-    if size.width <= 0.0 || size.height <= 0.0 {
-        return None;
-    }
-
-    let hwnd = HWND(hwnd);
-    let mut backend = D2DRenderBackend::new(hwnd)?;
-    backend.set_scale(scale);
-    backend.begin(size);
-    backend.replay(commands);
-    backend.end();
-    Some(())
+    render_to_hwnd_with_registries(hwnd, size, scale, commands, None, None)
 }
 
 /// Like [`render_to_hwnd`], but resolves `DrawImage`/`DrawText` paint

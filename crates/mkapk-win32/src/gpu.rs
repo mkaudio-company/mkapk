@@ -78,9 +78,12 @@ unsafe fn create_render_target(
 #[cfg(target_os = "windows")]
 pub fn clear_render_target(context: &D3D11Context, color: [f32; 4]) {
     unsafe {
-        let d3d_context = ID3D11DeviceContext::from_raw(context.context as *mut _);
-        let rtv = ID3D11RenderTargetView::from_raw(context.render_target as *mut _);
-        d3d_context.ClearRenderTargetView(&rtv, &color);
+        // Borrowed: `context` keeps its own references.
+        let d3d_context = ID3D11DeviceContext::from_raw_borrowed(&context.context);
+        let rtv = ID3D11RenderTargetView::from_raw_borrowed(&context.render_target);
+        if let (Some(d3d_context), Some(rtv)) = (d3d_context, rtv) {
+            d3d_context.ClearRenderTargetView(rtv, &color);
+        }
     }
 }
 

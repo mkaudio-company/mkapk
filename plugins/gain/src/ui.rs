@@ -5,9 +5,9 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use mkapk_core::{
-    CommandList, Event, EventDispatcher, EventResponse, Insetsf, LayoutConstraints,
-    LayoutDirection, LayoutEngine, LayoutNode, LayoutResult, MouseEvent, PaintCommand,
-    PointerEvent, Rectf, Sizef, TraverseOrder, Tree, Widget, WidgetId, downcast_widget_ref,
+    CommandList, Event, EventDispatcher, EventResponse, LayoutConstraints, LayoutDirection,
+    LayoutEngine, LayoutNode, LayoutResult, MouseEvent, PaintCommand, PointerEvent, Rectf, Sizef,
+    TraverseOrder, Tree, Widget, WidgetId, downcast_widget_ref,
 };
 use mkapk_host::{
     EditorHost, LockFreeParameterGateway, NormalizedValue, ParameterId, ParentWindowHandle,
@@ -60,6 +60,8 @@ pub struct GainEditor {
     tree: Tree,
     layout_engine: LayoutEngine,
     layout: LayoutResult,
+    // Not read yet: this design has no parameter widgets.
+    #[allow(dead_code)]
     gateway: Arc<LockFreeParameterGateway>,
     // Accepted for constructor-signature compatibility with the plugin
     // scaffold's format entry points (`bin/standalone.rs`, VST3/AU/AAX),
@@ -95,22 +97,9 @@ impl GainEditor {
             padding: theme.padding,
             ..LayoutNode::default()
         });
-        let margin = Insetsf::uniform(4.0);
-        for &id in &[] {
-            layout_engine.set_node(LayoutNode {
-                id,
-                margin,
-                ..LayoutNode::default()
-            });
-        }
 
         let size = Sizef::new(760.0, 600.0);
-        let constraints = LayoutConstraints {
-            min_width: Some(size.width),
-            max_width: Some(size.width),
-            min_height: Some(size.height),
-            max_height: Some(size.height),
-        };
+        let constraints = LayoutConstraints::tight(size);
         let layout = layout_engine.compute(&tree, constraints);
 
         #[cfg(target_os = "macos")]
@@ -190,12 +179,7 @@ impl PluginEditor for GainEditor {
 
     fn resize(&mut self, size: Sizef) {
         self.size = size;
-        let constraints = LayoutConstraints {
-            min_width: Some(size.width),
-            max_width: Some(size.width),
-            min_height: Some(size.height),
-            max_height: Some(size.height),
-        };
+        let constraints = LayoutConstraints::tight(size);
         self.layout = self.layout_engine.compute(&self.tree, constraints);
         self.apply_layout();
         #[cfg(target_os = "macos")]

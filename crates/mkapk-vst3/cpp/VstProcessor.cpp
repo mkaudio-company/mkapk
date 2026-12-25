@@ -86,6 +86,14 @@ tresult PLUGIN_API VstProcessor::getState(IBStream* state) {
     return kResultOk;
 }
 
+tresult PLUGIN_API VstProcessor::setupProcessing(ProcessSetup& setup) {
+    const tresult result = AudioEffect::setupProcessing(setup);
+    if (result == kResultOk && processorHandle) {
+        mkapk_vst3_processor_prepare(processorHandle, setup.sampleRate, setup.maxSamplesPerBlock);
+    }
+    return result;
+}
+
 tresult PLUGIN_API VstProcessor::process(ProcessData& data) {
     // Apply host-delivered automation (the last point in each queue,
     // matching this crate's block-granular parameter model rather than

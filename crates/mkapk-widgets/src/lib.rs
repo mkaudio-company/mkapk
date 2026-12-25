@@ -2,12 +2,14 @@
 #![deny(unsafe_code)]
 
 pub mod button;
+pub mod control;
 pub mod knob;
 pub mod label;
 pub mod slider;
 pub mod theme;
 
 pub use button::Button;
+pub use control::{ControlStyle, ParameterControl};
 pub use knob::Knob;
 pub use label::Label;
 pub use slider::Slider;
@@ -48,6 +50,67 @@ mod tests {
         let label = Label::new("Gain", Theme::default());
         assert_widget(&label);
         assert_ne!(label.id(), mkapk_core::WidgetId::default());
+    }
+
+    #[test]
+    fn callback_can_replace_itself() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let log = Rc::new(RefCell::new(Vec::new()));
+        type Slot = core::cell::Cell<Option<Box<dyn FnMut()>>>;
+        let slot: Rc<Slot> = Rc::default();
+        let (inner_slot, first_log, second_log) = (slot.clone(), log.clone(), log.clone());
+        slot.set(Some(Box::new(move || {
+            first_log.borrow_mut().push(1);
+            let second_log = second_log.clone();
+            inner_slot.set(Some(Box::new(move || second_log.borrow_mut().push(2))));
+        })));
+        control::call(&slot, |callback| callback());
+        control::call(&slot, |callback| callback());
+        control::call(&slot, |callback| callback());
+        assert_eq!(*log.borrow(), [1, 2, 2]);
+    }
+
+    #[test]
+    fn dragging_a_slider_reports_the_new_value() {
+        use mkapk_core::{Modifiers, MouseButton, MouseEvent, Pointf, Rectf, Sizef};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut slider = Slider::new(ParameterId(1), NormalizedValue::new(0.0), Theme::default());
+        slider.set_frame(Rectf::new(Pointf::new(10.0, 0.0), Sizef::new(100.0, 20.0)));
+        let changes = Rc::new(RefCell::new(Vec::new()));
+        let changes_in_callback = changes.clone();
+        slider.on_changed(move |id, value| changes_in_callback.borrow_mut().push((id, value)));
+        slider.on_mouse_down(&MouseEvent {
+            button: MouseButton::Left,
+            position: Pointf::new(35.0, 5.0),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        });
+        assert_eq!(
+            *changes.borrow(),
+            [(ParameterId(1), NormalizedValue::new(0.25))]
+        );
+    }
+
+    #[test]
+    fn labels_draw_their_own_text_layout() {
+        use mkapk_core::{CommandList, LayoutConstraints, PaintCommand, TextLayoutId};
+
+        let mut label = Label::new("\u{d55c}\u{ae00}", Theme::default());
+        label.set_text_layout(TextLayoutId(7));
+        let mut commands = CommandList::new();
+        label.paint(&mut commands);
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            PaintCommand::DrawText { text, .. } if *text == TextLayoutId(7)
+        )));
+        // Sized by characters, not by UTF-8 bytes.
+        let two_letters = Label::new("ab", Theme::default());
+        let constraints = LayoutConstraints::default();
+        assert_eq!(label.layout(constraints), two_letters.layout(constraints));
     }
 
     #[test]

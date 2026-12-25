@@ -26,12 +26,14 @@ impl AccessibilityBackend for NoopBackend {
     fn post_notification(&mut self, _notification: &str) {}
 }
 
-#[cfg(all(feature = "backend", target_os = "macos"))]
+/// Prints updates to standard output, for debugging. The real macOS bridge is
+/// `mkapk_mac::accessibility`.
+#[cfg(feature = "backend")]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct MacBackend;
+pub struct LogBackend;
 
-#[cfg(all(feature = "backend", target_os = "macos"))]
-impl AccessibilityBackend for MacBackend {
+#[cfg(feature = "backend")]
+impl AccessibilityBackend for LogBackend {
     fn update_tree(&mut self, tree: &AccessibilityTree) {
         std::println!("{}", tree.root());
     }
@@ -41,30 +43,18 @@ impl AccessibilityBackend for MacBackend {
     }
 }
 
-#[cfg(all(feature = "backend", target_os = "windows"))]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct WinBackend;
+#[cfg(all(feature = "backend", target_os = "macos"))]
+pub type MacBackend = LogBackend;
 
 #[cfg(all(feature = "backend", target_os = "windows"))]
-impl AccessibilityBackend for WinBackend {
-    fn update_tree(&mut self, tree: &AccessibilityTree) {
-        std::println!("{}", tree.root());
-    }
+pub type WinBackend = LogBackend;
 
-    fn post_notification(&mut self, notification: &str) {
-        std::println!("{notification}");
-    }
-}
-
+/// The logging backend with the `backend` feature, otherwise one that does
+/// nothing.
 pub fn default_backend() -> Box<dyn AccessibilityBackend> {
-    #[cfg(all(feature = "backend", target_os = "macos"))]
+    #[cfg(feature = "backend")]
     {
-        Box::new(MacBackend)
-    }
-
-    #[cfg(all(feature = "backend", target_os = "windows"))]
-    {
-        Box::new(WinBackend)
+        Box::new(LogBackend)
     }
 
     #[cfg(not(feature = "backend"))]

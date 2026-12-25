@@ -15,4 +15,6 @@ pub use parameter::{
     LockFreeParameterGateway, NormalizedValue, ParameterGateway, ParameterId, ParameterInfo,
     ParameterMessage,
 };
-pub use processor::{ChannelLayout, PluginKind, Processor, apply_pending_parameters};
+pub use processor::{
+    ChannelBuffers, ChannelLayout, MAX_CHANNELS, PluginKind, Processor, apply_pending_parameters,
+};

@@ -1,3 +1,4 @@
+//! Input events and their dispatch through the widget tree.
 use alloc::vec::Vec;
 
 use crate::{LayoutResult, Pointf, Rectf, Tree, WidgetId};
@@ -155,7 +156,8 @@ impl<'a> EventDispatcher<'a> {
             return None;
         }
 
-        for &child in self.tree.children_of(id) {
+        // Later siblings are painted on top of earlier ones, so they win.
+        for &child in self.tree.children_of(id).iter().rev() {
             if let Some(hit) = self.hit_test_node(child, point) {
                 return Some(hit);
             }
@@ -254,15 +256,6 @@ mod tests {
         }
     }
 
-    fn fixed_constraints(width: f32, height: f32) -> LayoutConstraints {
-        LayoutConstraints {
-            min_width: Some(width),
-            max_width: Some(width),
-            min_height: Some(height),
-            max_height: Some(height),
-        }
-    }
-
     fn make_mouse_event(x: f32, y: f32) -> Event {
         Event::MouseDown(MouseEvent {
             button: MouseButton::Left,
@@ -320,7 +313,7 @@ mod tests {
                 ..LayoutNode::default()
             });
 
-        let layout = engine.compute(&tree, fixed_constraints(100.0, 100.0));
+        let layout = engine.compute(&tree, LayoutConstraints::tight(Sizef::new(100.0, 100.0)));
 
         (
             tree,
@@ -407,7 +400,7 @@ mod tests {
                 ..LayoutNode::default()
             });
 
-        let layout = engine.compute(&tree, fixed_constraints(100.0, 100.0));
+        let layout = engine.compute(&tree, LayoutConstraints::tight(Sizef::new(100.0, 100.0)));
         let mut dispatcher = EventDispatcher::new(&tree, &layout);
         let response = dispatcher.dispatch(make_mouse_event(10.0, 10.0));
 

@@ -1,3 +1,5 @@
+//! Colors and metrics shared by all widgets.
+
 use mkapk_core::{Color, Insetsf};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -11,6 +13,14 @@ pub struct Theme {
     pub corner_radius: f32,
     pub padding: Insetsf,
     pub font_size: f32,
+}
+
+impl Theme {
+    /// A rough width for `text` at `font_size`, for layout before the
+    /// platform's text layout has measured it.
+    pub(crate) fn estimate_text_width(&self, text: &str) -> f32 {
+        text.chars().count() as f32 * self.font_size * 0.6
+    }
 }
 
 impl Default for Theme {

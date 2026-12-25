@@ -5,7 +5,9 @@
 //! specific to one plugin.
 use std::os::raw::c_void;
 
-use mkapk_host::{MidiMessage, NormalizedValue, ParameterId, ParameterInfo, Processor};
+use mkapk_host::{
+    ChannelBuffers, MidiMessage, NormalizedValue, ParameterId, ParameterInfo, Processor,
+};
 
 /// Constructs a transient processor just to answer a bus-layout query --
 /// never touches the real, persistent per-instance processor created by
@@ -27,13 +29,17 @@ pub fn parameter_count(parameters: &[ParameterInfo]) -> i32 {
     parameters.len() as i32
 }
 
+fn parameter(parameters: &[ParameterInfo], index: i32) -> Option<&ParameterInfo> {
+    parameters.get(usize::try_from(index).ok()?)
+}
+
 pub fn parameter_id(parameters: &[ParameterInfo], index: i32) -> u32 {
-    parameters[index as usize].id.0
+    parameter(parameters, index).map_or(0, |info| info.id.0)
 }
 
 /// Writes up to `out_capacity` UTF-16 code units (including a trailing
 /// NUL) of the parameter's display name into `out`; returns the unit count
-/// written.
+/// written, or -1 (and an empty name) if `index` is out of range.
 ///
 /// # Safety
 /// `out` must be valid for `out_capacity` writable `u16`s -- upheld by this
@@ -44,7 +50,14 @@ pub unsafe fn parameter_name(
     out: *mut u16,
     out_capacity: i32,
 ) -> i32 {
-    let mut units: Vec<u16> = parameters[index as usize].name.encode_utf16().collect();
+    if out.is_null() || out_capacity <= 0 {
+        return -1;
+    }
+    let Some(info) = parameter(parameters, index) else {
+        unsafe { *out = 0 };
+        return -1;
+    };
+    let mut units: Vec<u16> = info.name.encode_utf16().collect();
     units.truncate((out_capacity as usize).saturating_sub(1));
     units.push(0);
     unsafe {
@@ -54,11 +67,13 @@ pub unsafe fn parameter_name(
 }
 
 pub fn parameter_default(parameters: &[ParameterInfo], index: i32) -> f64 {
-    parameters[index as usize].default_value.get()
+    parameter(parameters, index).map_or(0.0, |info| info.default_value.get())
 }
 
 pub fn parameter_step_count(parameters: &[ParameterInfo], index: i32) -> i32 {
-    parameters[index as usize].step_count.unwrap_or(0) as i32
+    parameter(parameters, index)
+        .and_then(|info| info.step_count)
+        .unwrap_or(0) as i32
 }
 
 pub fn midi_cc_to_param(midi_cc_map: &[(u8, ParameterId)], midi_cc_number: i32) -> Option<u32> {
@@ -96,7 +111,7 @@ unsafe fn with_processor<'a>(handle: *mut c_void) -> &'a mut Box<dyn Processor> 
 /// `handle` must be a still-live pointer previously returned by [`create`].
 pub unsafe fn prepare(handle: *mut c_void, sample_rate: f64, max_samples_per_block: i32) {
     unsafe {
-        with_processor(handle).prepare(sample_rate, max_samples_per_block as usize);
+        with_processor(handle).prepare(sample_rate, max_samples_per_block.max(0) as usize);
     }
 }
 
@@ -124,31 +139,7 @@ pub unsafe fn get_parameter(handle: *mut c_void, param_id: u32) -> f64 {
 /// # Safety
 /// `handle` must be a still-live pointer previously returned by [`create`].
 pub unsafe fn handle_midi(handle: *mut c_void, status: u8, data1: u8, data2: u8) {
-    let channel = status & 0x0F;
-    let message = match status & 0xF0 {
-        0x90 if data2 > 0 => Some(MidiMessage::NoteOn {
-            channel,
-            note: data1,
-            velocity: data2,
-        }),
-        0x90 => Some(MidiMessage::NoteOff {
-            channel,
-            note: data1,
-            velocity: data2,
-        }),
-        0x80 => Some(MidiMessage::NoteOff {
-            channel,
-            note: data1,
-            velocity: data2,
-        }),
-        0xA0 => Some(MidiMessage::PolyphonicKeyPressure {
-            channel,
-            note: data1,
-            pressure: data2,
-        }),
-        _ => None,
-    };
-    if let Some(message) = message {
+    if let Some(message) = MidiMessage::from_bytes(status, data1, data2) {
         unsafe {
             with_processor(handle).handle_midi(message);
         }
@@ -168,28 +159,95 @@ pub unsafe fn process(
     num_outputs: i32,
     num_frames: i32,
 ) {
+    // Hosts may flush parameters with an empty block and null buffers.
+    if num_frames <= 0 {
+        return;
+    }
     let num_frames = num_frames as usize;
-    let input_slices: Vec<&[f32]> = unsafe {
-        if num_inputs > 0 {
-            std::slice::from_raw_parts(inputs, num_inputs as usize)
-                .iter()
-                .map(|&p| std::slice::from_raw_parts(p, num_frames))
-                .collect()
-        } else {
-            Vec::new()
-        }
-    };
-    let mut output_slices: Vec<&mut [f32]> = unsafe {
-        if num_outputs > 0 {
-            std::slice::from_raw_parts(outputs, num_outputs as usize)
-                .iter()
-                .map(|&p| std::slice::from_raw_parts_mut(p, num_frames))
-                .collect()
-        } else {
-            Vec::new()
-        }
-    };
+    // SAFETY: the caller guarantees both channel arrays; a null channel is
+    // passed on as an empty one.
     unsafe {
-        with_processor(handle).process(&input_slices, &mut output_slices);
+        let inputs = channel_pointers(inputs, num_inputs).iter().map(|&channel| {
+            if channel.is_null() {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(channel, num_frames)
+            }
+        });
+        let outputs = channel_pointers(outputs, num_outputs)
+            .iter()
+            .map(|&channel| {
+                if channel.is_null() {
+                    &mut [][..]
+                } else {
+                    std::slice::from_raw_parts_mut(channel, num_frames)
+                }
+            });
+        ChannelBuffers::new(inputs, outputs).process(&mut **with_processor(handle));
+    }
+}
+
+/// # Safety
+/// `channels` must be null or valid for `count` reads for as long as `'a`.
+unsafe fn channel_pointers<'a, T>(channels: *const T, count: i32) -> &'a [T] {
+    if channels.is_null() || count <= 0 {
+        return &[];
+    }
+    unsafe { std::slice::from_raw_parts(channels, count as usize) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mkapk_host::ChannelLayout;
+
+    struct Doubler;
+
+    impl Processor for Doubler {
+        fn prepare(&mut self, _sample_rate: f64, _max_block_size: usize) {}
+        fn process(&mut self, inputs: &[&[f32]], outputs: &mut [&mut [f32]]) {
+            for (input, output) in inputs.iter().zip(outputs) {
+                for (x, y) in input.iter().zip(output.iter_mut()) {
+                    *y = x * 2.0;
+                }
+            }
+        }
+        fn reset(&mut self) {}
+        fn channel_layout(&self) -> ChannelLayout {
+            ChannelLayout::default()
+        }
+        fn parameters(&self) -> &[ParameterInfo] {
+            &[]
+        }
+        fn set_parameter(&mut self, _id: ParameterId, _value: NormalizedValue) {}
+        fn parameter_value(&self, _id: ParameterId) -> NormalizedValue {
+            NormalizedValue::new(0.0)
+        }
+    }
+
+    #[test]
+    fn process_tolerates_empty_blocks_and_null_channels() {
+        let handle = create(&mut || Box::new(Doubler));
+        let input = [1.0_f32, 2.0];
+        let mut output = [0.0_f32; 2];
+        let inputs = [std::ptr::null(), input.as_ptr()];
+        let outputs = [std::ptr::null_mut(), output.as_mut_ptr()];
+        unsafe {
+            process(handle, std::ptr::null(), 2, std::ptr::null(), 2, 0);
+            process(handle, std::ptr::null(), 2, std::ptr::null(), 2, 2);
+            process(handle, inputs.as_ptr(), 2, outputs.as_ptr(), 2, 2);
+            destroy(handle);
+        }
+        assert_eq!(output, [2.0, 4.0]);
+    }
+
+    #[test]
+    fn unknown_parameter_indices_are_harmless() {
+        let mut name = [1_u16; 4];
+        assert_eq!(parameter_id(&[], 0), 0);
+        assert_eq!(parameter_default(&[], -1), 0.0);
+        assert_eq!(parameter_step_count(&[], 3), 0);
+        let written = unsafe { parameter_name(&[], 0, name.as_mut_ptr(), 4) };
+        assert_eq!((written, name[0]), (-1, 0));
     }
 }

@@ -9,6 +9,7 @@ use mkapk_core::AccessibilityTree;
 
 #[cfg(target_os = "macos")]
 mod macos {
+    use std::cell::RefCell;
     use std::ffi::c_void;
     use std::ptr;
     use std::sync::Once;
@@ -17,7 +18,7 @@ mod macos {
     use cocoa::foundation::{NSPoint, NSRect, NSSize, NSString};
     use mkapk_core::{AccessibilityNode, AccessibilityTree, Rectf, Role};
     use objc::declare::ClassDecl;
-    use objc::rc::StrongPtr;
+    use objc::rc::{StrongPtr, WeakPtr};
     use objc::runtime::{BOOL, Class, NO, Object, Sel, YES};
     use objc::{class, msg_send, sel};
 
@@ -30,6 +31,14 @@ mod macos {
         value: Option<String>,
         bounds: Rectf,
         children: Vec<StrongPtr>,
+        /// The view this element was attached to; `bounds` are relative to its
+        /// top-left corner.
+        view: RefCell<Option<WeakPtr>>,
+    }
+
+    /// An autoreleased `NSString`, as Cocoa getters are expected to return.
+    unsafe fn nsstring(s: &str) -> id {
+        unsafe { StrongPtr::new(NSString::alloc(nil).init_str(s)).autorelease() }
     }
 
     extern "C" fn dealloc(this: &mut Object, _cmd: Sel) {
@@ -53,14 +62,14 @@ mod macos {
 
     extern "C" fn accessibility_label(this: &Object, _cmd: Sel) -> id {
         match &unsafe { state_of(this) }.label {
-            Some(s) => unsafe { NSString::alloc(nil).init_str(s) },
+            Some(s) => unsafe { nsstring(s) },
             None => nil,
         }
     }
 
     extern "C" fn accessibility_value(this: &Object, _cmd: Sel) -> id {
         match &unsafe { state_of(this) }.value {
-            Some(s) => unsafe { NSString::alloc(nil).init_str(s) },
+            Some(s) => unsafe { nsstring(s) },
             None => nil,
         }
     }
@@ -81,12 +90,36 @@ mod macos {
         YES
     }
 
+    /// The element's frame in screen coordinates, or its plain bounds while
+    /// it isn't attached to a view in a window.
     extern "C" fn accessibility_frame(this: &Object, _cmd: Sel) -> NSRect {
-        let bounds = unsafe { state_of(this) }.bounds;
-        NSRect::new(
-            NSPoint::new(bounds.origin.x as f64, bounds.origin.y as f64),
-            NSSize::new(bounds.size.width as f64, bounds.size.height as f64),
-        )
+        let state = unsafe { state_of(this) };
+        let mut frame = NSRect::new(
+            NSPoint::new(state.bounds.origin.x as f64, state.bounds.origin.y as f64),
+            NSSize::new(
+                state.bounds.size.width as f64,
+                state.bounds.size.height as f64,
+            ),
+        );
+        let Some(view) = state.view.borrow().as_ref().map(WeakPtr::load) else {
+            return frame;
+        };
+        if view.is_null() {
+            return frame;
+        }
+        unsafe {
+            let window: id = msg_send![*view, window];
+            if window == nil {
+                return frame;
+            }
+            let is_flipped: BOOL = msg_send![*view, isFlipped];
+            if is_flipped == NO {
+                let view_bounds: NSRect = msg_send![*view, bounds];
+                frame.origin.y = view_bounds.size.height - frame.origin.y - frame.size.height;
+            }
+            let in_window: NSRect = msg_send![*view, convertRect: frame toView: nil];
+            msg_send![window, convertRectToScreen: in_window]
+        }
     }
 
     fn role_to_nsstring(role: Role) -> id {
@@ -100,7 +133,7 @@ mod macos {
             Role::Panel => "AXGroup",
             Role::None => "AXUnknown",
         };
-        unsafe { NSString::alloc(nil).init_str(s) }
+        unsafe { nsstring(s) }
     }
 
     static REGISTER_CLASS: Once = Once::new();
@@ -152,6 +185,7 @@ mod macos {
             value: node.value.clone(),
             bounds: node.bounds,
             children,
+            view: RefCell::new(None),
         });
         let state_ptr = Box::into_raw(state) as *mut c_void;
 
@@ -160,6 +194,9 @@ mod macos {
             let obj: id = msg_send![obj, init];
             let obj_ref: &mut Object = &mut *obj;
             obj_ref.set_ivar::<*mut c_void>(IVAR_NAME, state_ptr);
+            for child in &state_of(obj_ref).children {
+                let _: () = msg_send![**child, setAccessibilityParent: obj];
+            }
             StrongPtr::new(obj)
         }
     }
@@ -172,6 +209,14 @@ mod macos {
         AccessibilityElementHandle(build_element(tree.root()))
     }
 
+    fn set_view(element: &StrongPtr, view: &WeakPtr) {
+        let state = unsafe { state_of(&***element) };
+        *state.view.borrow_mut() = Some(view.clone());
+        for child in &state.children {
+            set_view(child, view);
+        }
+    }
+
     /// Makes `root` the sole accessibility child of `view`, so assistive
     /// tools querying the view discover the whole mirrored widget tree.
     pub fn attach_to_view(view: *mut c_void, root: &AccessibilityElementHandle) {
@@ -180,6 +225,8 @@ mod macos {
         }
         unsafe {
             let view = view as id;
+            set_view(&root.0, &StrongPtr::retain(view).weak());
+            let _: () = msg_send![*root.0, setAccessibilityParent: view];
             let array: id = msg_send![class!(NSMutableArray), arrayWithCapacity: 1usize];
             let _: () = msg_send![array, addObject: *root.0];
             let _: () = msg_send![view, setAccessibilityChildren: array];

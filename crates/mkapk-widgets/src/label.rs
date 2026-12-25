@@ -1,3 +1,5 @@
+//! A single line of text.
+
 use core::cell::Cell;
 
 use mkapk_core::{
@@ -10,6 +12,7 @@ use crate::Theme;
 pub struct Label {
     id: WidgetId,
     text: String,
+    text_layout: TextLayoutId,
     theme: Theme,
     frame: Cell<Rectf>,
 }
@@ -19,6 +22,7 @@ impl Label {
         Self {
             id: WidgetId::new(),
             text: text.into(),
+            text_layout: TextLayoutId(0),
             theme,
             frame: Cell::new(Rectf::default()),
         }
@@ -35,6 +39,12 @@ impl Label {
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.text = text.into();
     }
+
+    /// Selects the registered text layout to draw, id 0 by default. Widgets
+    /// with different texts need different ids.
+    pub fn set_text_layout(&mut self, text_layout: TextLayoutId) {
+        self.text_layout = text_layout;
+    }
 }
 
 impl Widget for Label {
@@ -43,7 +53,7 @@ impl Widget for Label {
     }
 
     fn layout(&self, _constraints: LayoutConstraints) -> Sizef {
-        let text_width = self.text.len() as f32 * self.theme.font_size * 0.6;
+        let text_width = self.theme.estimate_text_width(&self.text);
         Sizef::new(
             text_width + self.theme.padding.horizontal(),
             self.theme.font_size + self.theme.padding.vertical(),
@@ -57,7 +67,7 @@ impl Widget for Label {
                 frame.origin.x + self.theme.padding.left,
                 frame.origin.y + self.theme.padding.top,
             ),
-            text: TextLayoutId(0),
+            text: self.text_layout,
         });
     }
 

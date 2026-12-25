@@ -1,3 +1,4 @@
+//! The real-time audio processor contract shared by every plugin format.
 use crate::midi::MidiMessage;
 use crate::parameter::{
     LockFreeParameterGateway, NormalizedValue, ParameterId, ParameterInfo, ParameterMessage,
@@ -84,6 +85,75 @@ pub fn apply_pending_parameters(gateway: &LockFreeParameterGateway, processor: &
             processor.set_parameter(id, value);
         }
     });
+}
+
+/// The most channels per direction a [`ChannelBuffers`] passes on.
+pub const MAX_CHANNELS: usize = 32;
+
+/// The channel slices of one block, collected without allocating so that a
+/// format's real-time callback can build them on the stack.
+pub struct ChannelBuffers<'a> {
+    inputs: [&'a [f32]; MAX_CHANNELS],
+    outputs: [&'a mut [f32]; MAX_CHANNELS],
+    input_count: usize,
+    output_count: usize,
+}
+
+impl<'a> ChannelBuffers<'a> {
+    /// Collects up to [`MAX_CHANNELS`] channels each way. Outputs beyond that
+    /// are silenced.
+    pub fn new(
+        inputs: impl IntoIterator<Item = &'a [f32]>,
+        outputs: impl IntoIterator<Item = &'a mut [f32]>,
+    ) -> Self {
+        let mut buffers = Self {
+            inputs: [&[]; MAX_CHANNELS],
+            outputs: std::array::from_fn(|_| <&mut [f32]>::default()),
+            input_count: 0,
+            output_count: 0,
+        };
+        for (slot, input) in buffers.inputs.iter_mut().zip(inputs) {
+            *slot = input;
+            buffers.input_count += 1;
+        }
+        for output in outputs {
+            match buffers.outputs.get_mut(buffers.output_count) {
+                Some(slot) => {
+                    *slot = output;
+                    buffers.output_count += 1;
+                }
+                None => output.fill(0.0),
+            }
+        }
+        buffers
+    }
+
+    /// Runs `processor` on this block.
+    pub fn process(&mut self, processor: &mut dyn Processor) {
+        processor.process(
+            &self.inputs[..self.input_count],
+            &mut self.outputs[..self.output_count],
+        );
+    }
+
+    /// Copies the inputs to the outputs unchanged; outputs without an input
+    /// are silenced.
+    pub fn bypass(&mut self) {
+        for (index, output) in self.outputs[..self.output_count].iter_mut().enumerate() {
+            let input = self.inputs[index];
+            let len = input.len().min(output.len());
+            output[..len].copy_from_slice(&input[..len]);
+            output[len..].fill(0.0);
+        }
+    }
+
+    /// The highest absolute sample value in the outputs.
+    pub fn output_peak(&self) -> f32 {
+        self.outputs[..self.output_count]
+            .iter()
+            .flat_map(|channel| channel.iter())
+            .fold(0.0_f32, |max, &sample| max.max(sample.abs()))
+    }
 }
 
 #[cfg(test)]
@@ -196,5 +266,24 @@ mod tests {
             processor.parameter_value(ParameterId(1)),
             NormalizedValue::new(1.0)
         );
+    }
+
+    #[test]
+    fn channel_buffers_bypass_and_measure() {
+        let input = [0.5_f32, -0.75];
+        let (mut left, mut right) = ([9.0_f32; 2], [9.0_f32; 2]);
+        let mut buffers = ChannelBuffers::new([&input[..]], [&mut left[..], &mut right[..]]);
+        buffers.bypass();
+        assert_eq!(buffers.output_peak(), 0.75);
+        assert_eq!(left, input);
+        assert_eq!(right, [0.0; 2]);
+    }
+
+    #[test]
+    fn channel_buffers_silence_channels_over_the_limit() {
+        let mut storage = vec![[1.0_f32; 2]; MAX_CHANNELS + 1];
+        let _ = ChannelBuffers::new([], storage.iter_mut().map(|channel| &mut channel[..]));
+        assert_eq!(storage[MAX_CHANNELS], [0.0; 2]);
+        assert_eq!(storage[0], [1.0; 2]);
     }
 }

@@ -1,3 +1,4 @@
+//! The [`Widget`] trait and layout constraints.
 use core::any::Any;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -62,4 +63,26 @@ pub struct LayoutConstraints {
     pub max_width: Option<f32>,
     pub min_height: Option<f32>,
     pub max_height: Option<f32>,
+}
+
+impl LayoutConstraints {
+    /// Constraints that only `size` satisfies.
+    pub const fn tight(size: Sizef) -> Self {
+        Self {
+            min_width: Some(size.width),
+            max_width: Some(size.width),
+            min_height: Some(size.height),
+            max_height: Some(size.height),
+        }
+    }
+
+    /// Constraints allowing anything up to `size`.
+    pub const fn loose(size: Sizef) -> Self {
+        Self {
+            min_width: None,
+            max_width: Some(size.width),
+            min_height: None,
+            max_height: Some(size.height),
+        }
+    }
 }

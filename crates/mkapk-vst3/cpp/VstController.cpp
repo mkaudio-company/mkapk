@@ -3,6 +3,9 @@
 #include "VstBridge.h"
 #include "VstView.h"
 
+#include "pluginterfaces/base/ibstream.h"
+
+#include <algorithm>
 #include <cstring>
 
 using namespace Steinberg;
@@ -25,6 +28,42 @@ tresult PLUGIN_API VstController::initialize(FUnknown* context) {
     }
 
     return kResultOk;
+}
+
+// Reads what `VstProcessor::getState` writes: one `double` per parameter.
+tresult PLUGIN_API VstController::setComponentState(IBStream* state) {
+    if (!state) {
+        return kResultFalse;
+    }
+    const int32_t count = mkapk_vst3_parameter_count();
+    for (int32_t i = 0; i < count; ++i) {
+        double value = 0.0;
+        int32 bytesRead = 0;
+        state->read(&value, sizeof(double), &bytesRead);
+        if (bytesRead != sizeof(double)) {
+            break;
+        }
+        setParamNormalized(mkapk_vst3_parameter_id(i), value);
+    }
+    return kResultOk;
+}
+
+tresult PLUGIN_API VstController::setParamNormalized(ParamID id, ParamValue value) {
+    const tresult result = EditControllerEx1::setParamNormalized(id, value);
+    if (result == kResultOk) {
+        for (VstEditorView* view : openViews) {
+            view->parameterChanged(id, value);
+        }
+    }
+    return result;
+}
+
+void VstController::viewOpened(VstEditorView* view) {
+    openViews.push_back(view);
+}
+
+void VstController::viewClosed(VstEditorView* view) {
+    openViews.erase(std::remove(openViews.begin(), openViews.end(), view), openViews.end());
 }
 
 IPlugView* PLUGIN_API VstController::createView(FIDString name) {

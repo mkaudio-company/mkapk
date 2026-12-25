@@ -202,7 +202,7 @@ impl<'a> CoreGraphicsRenderBackend<'a> {
 }
 
 #[cfg(target_os = "macos")]
-fn color_components(color: Color) -> (CGFloat, CGFloat, CGFloat, CGFloat) {
+pub(crate) fn color_components(color: Color) -> (CGFloat, CGFloat, CGFloat, CGFloat) {
     const SCALE: f32 = 1.0 / 255.0;
     (
         (color.r as f32 * SCALE) as CGFloat,
@@ -313,13 +313,7 @@ pub fn render_to_view(
     scale: f32,
     commands: &CommandList,
 ) -> Option<()> {
-    let (view, cg_context) = lock_view_context(view)?;
-    let mut backend = CoreGraphicsRenderBackend::new(cg_context, Rectf::default(), scale);
-    backend.begin(size);
-    backend.replay(commands);
-    backend.end();
-    unlock_view(view);
-    Some(())
+    render_to_view_with_registries(view, size, scale, commands, None, None)
 }
 
 /// Like [`render_to_view`], but resolves `DrawImage`/`DrawText` paint
@@ -348,16 +342,22 @@ pub fn render_to_view_with_registries(
     Some(())
 }
 
+/// Draws `layout` with its top-left corner at `position`, measured from the
+/// top left of a view that is `size` large.
 #[cfg(target_os = "macos")]
 pub fn render_text_to_view(
     view: *mut core::ffi::c_void,
-    _size: Sizef,
+    size: Sizef,
     _scale: f32,
     layout: &crate::TextLayout,
     position: Pointf,
 ) -> Option<()> {
     let (view, cg_context) = lock_view_context(view)?;
+    cg_context.save();
+    cg_context.translate(0.0, size.height as CGFloat);
+    cg_context.scale(1.0, -1.0);
     layout.draw(&cg_context, position);
+    cg_context.restore();
     unlock_view(view);
     Some(())
 }
@@ -471,6 +471,65 @@ mod tests {
     #[test]
     fn core_graphics_render_backend_size() {
         let _ = core::mem::size_of::<CoreGraphicsRenderBackend>();
+    }
+
+    /// "L" has its ink at the bottom left, so this fails if text is mirrored
+    /// either way.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn text_is_drawn_upright_in_its_color() {
+        const SIZE: usize = 40;
+        let color_space = CGColorSpace::create_device_rgb();
+        let ctx = CGContext::create_bitmap_context(
+            None,
+            SIZE,
+            SIZE,
+            8,
+            SIZE * 4,
+            &color_space,
+            core_graphics::image::CGImageAlphaInfo::CGImageAlphaPremultipliedLast as u32,
+        );
+        let mut readback_ctx = ctx.clone();
+
+        let layout = crate::TextLayout::new("L", 40.0).with_color(Color::new(0, 255, 0, 255));
+        let text_size = layout.size();
+        let mut texts = crate::TextRegistry::new();
+        texts.insert(mkapk_core::TextLayoutId(0), layout);
+        let mut commands = CommandList::new();
+        commands.push(PaintCommand::DrawText {
+            position: Pointf::new(0.0, 0.0),
+            text: mkapk_core::TextLayoutId(0),
+        });
+
+        let mut backend = CoreGraphicsRenderBackend::with_registries(
+            ctx,
+            Rectf::default(),
+            1.0,
+            None,
+            Some(&texts),
+        );
+        backend.begin(Sizef::new(SIZE as f32, SIZE as f32));
+        backend.replay(&commands);
+        backend.end();
+        drop(backend);
+
+        let bytes_per_row = readback_ctx.bytes_per_row();
+        let data = readback_ctx.data();
+        // Bitmap rows run from the top down.
+        let ink = |rows: std::ops::Range<usize>, columns: std::ops::Range<usize>| -> u32 {
+            rows.flat_map(|y| columns.clone().map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    let pixel = &data[y * bytes_per_row + x * 4..][..4];
+                    assert_eq!((pixel[0], pixel[2]), (0, 0), "only green was drawn");
+                    u32::from(pixel[1])
+                })
+                .sum()
+        };
+        let middle = text_size.width as usize / 2;
+        assert!(ink(0..SIZE, 0..middle) > ink(0..SIZE, middle..SIZE));
+        assert!(ink(0..20, 0..middle) > 0);
+        assert!(ink(20..SIZE, middle..SIZE) > 0);
+        assert_eq!(ink(0..20, middle..SIZE), 0);
     }
 
     #[cfg(target_os = "macos")]

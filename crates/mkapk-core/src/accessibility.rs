@@ -1,3 +1,4 @@
+//! Accessibility metadata describing the widget tree to assistive technology.
 use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec::Vec;

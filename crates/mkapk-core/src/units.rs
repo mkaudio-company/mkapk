@@ -1,3 +1,4 @@
+//! Physical ([`Px`]) and density-independent ([`Dp`]) lengths.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Px(f32);
 

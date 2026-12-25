@@ -1,3 +1,5 @@
+//! Parameter identity, metadata, and the lock-free gateway carrying changes
+//! between the UI and audio threads.
 #[derive(Clone, Copy, Eq, Hash, Debug, Ord, PartialEq, PartialOrd)]
 pub struct ParameterId(pub u32);
 
@@ -6,7 +8,12 @@ pub struct NormalizedValue(f64);
 
 impl NormalizedValue {
     pub fn new(value: f64) -> Self {
-        Self(value.clamp(0.0, 1.0))
+        // `clamp` lets NaN through, which would poison the DSP.
+        Self(if value.is_nan() {
+            0.0
+        } else {
+            value.clamp(0.0, 1.0)
+        })
     }
 
     pub fn new_unchecked(value: f64) -> Self {
@@ -63,6 +70,16 @@ impl LockFreeParameterGateway {
         }
     }
 
+    /// Queues `message` for the audio thread. If nothing drains the queue (no
+    /// audio is running), the oldest message makes room, so that the latest
+    /// value is the one that arrives.
+    fn send_to_audio(&self, message: ParameterMessage) {
+        if let Err(error) = self.ui_to_audio.try_send(message) {
+            let _ = self.ui_to_audio_rx.try_recv();
+            let _ = self.ui_to_audio.try_send(error.into_inner());
+        }
+    }
+
     pub fn poll_ui_changes(&self, mut f: impl FnMut(ParameterMessage)) {
         while let Ok(msg) = self.audio_to_ui_rx.try_recv() {
             f(msg);
@@ -93,19 +110,15 @@ impl Default for LockFreeParameterGateway {
 
 impl ParameterGateway for LockFreeParameterGateway {
     fn begin_gesture(&self, id: ParameterId) {
-        let _result = self
-            .ui_to_audio
-            .try_send(ParameterMessage::BeginGesture(id));
+        self.send_to_audio(ParameterMessage::BeginGesture(id));
     }
 
     fn end_gesture(&self, id: ParameterId) {
-        let _result = self.ui_to_audio.try_send(ParameterMessage::EndGesture(id));
+        self.send_to_audio(ParameterMessage::EndGesture(id));
     }
 
     fn set_normalized(&self, id: ParameterId, value: NormalizedValue) {
-        let _result = self
-            .ui_to_audio
-            .try_send(ParameterMessage::SetNormalized(id, value));
+        self.send_to_audio(ParameterMessage::SetNormalized(id, value));
         if let Ok(mut values) = self.current_values.lock() {
             values.insert(id, value);
         }
@@ -134,6 +147,29 @@ mod tests {
     #[test]
     fn normalized_value_preserves_in_range() {
         assert_eq!(NormalizedValue::new(0.3).get(), 0.3);
+    }
+
+    #[test]
+    fn normalized_value_replaces_nan() {
+        assert_eq!(NormalizedValue::new(f64::NAN).get(), 0.0);
+    }
+
+    #[test]
+    fn full_queue_keeps_the_latest_value() {
+        let gateway = LockFreeParameterGateway::new(4);
+        let id = ParameterId(1);
+        for step in 0..=10 {
+            gateway.set_normalized(id, NormalizedValue::new(f64::from(step) / 10.0));
+        }
+        let mut last = None;
+        gateway.poll_audio_changes(|msg| last = Some(msg));
+        assert_eq!(
+            last,
+            Some(ParameterMessage::SetNormalized(
+                id,
+                NormalizedValue::new(1.0)
+            ))
+        );
     }
 
     #[test]

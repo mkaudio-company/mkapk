@@ -27,7 +27,7 @@ midir = "0.10"
 # facade doesn't wire up Windows yet as of 0.3.0, even though platform code
 # for it exists in the crate).
 [target.'cfg(target_os = "macos")'.dependencies]
-mkgraphic = "0.3.1"
+mkgraphic = "0.5"
 cocoa = "0.26.1"
 objc = "0.2.7"
 objc2 = "0.5"

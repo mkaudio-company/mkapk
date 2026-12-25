@@ -7,6 +7,10 @@
 using namespace Steinberg;
 using namespace Steinberg::Vst;
 
+namespace {
+constexpr uint32 kIdleIntervalMs = 16;
+}
+
 void VstEditorView::beginEditThunk(void* context, uint32_t paramId) {
     auto* view = static_cast<VstEditorView*>(context);
     if (auto* handler = view->getController()->getComponentHandler()) {
@@ -16,6 +20,9 @@ void VstEditorView::beginEditThunk(void* context, uint32_t paramId) {
 
 void VstEditorView::performEditThunk(void* context, uint32_t paramId, double value) {
     auto* view = static_cast<VstEditorView*>(context);
+    // The qualified call keeps the edit from echoing back into the editor.
+    static_cast<VstController*>(view->getController())
+        ->EditControllerEx1::setParamNormalized(paramId, value);
     if (auto* handler = view->getController()->getComponentHandler()) {
         handler->performEdit(paramId, value);
     }
@@ -48,6 +55,7 @@ VstEditorView::VstEditorView(VstController* controller) : EditorView(controller)
 }
 
 VstEditorView::~VstEditorView() {
+    closeEditor();
     if (editorHandle) {
         mkapk_vst3_editor_destroy(editorHandle);
     }
@@ -80,9 +88,41 @@ tresult PLUGIN_API VstEditorView::onSize(ViewRect* newSize) {
 }
 
 void VstEditorView::attachedToParent() {
+    EditorView::attachedToParent();
+    auto* vstController = static_cast<VstController*>(getController());
     mkapk_vst3_editor_open(editorHandle, systemWindow);
+    isOpen = true;
+    const int32_t count = mkapk_vst3_parameter_count();
+    for (int32_t i = 0; i < count; ++i) {
+        const ParamID id = mkapk_vst3_parameter_id(i);
+        parameterChanged(id, vstController->getParamNormalized(id));
+    }
+    vstController->viewOpened(this);
+    idleTimer = Timer::create(this, kIdleIntervalMs);
 }
 
 void VstEditorView::removedFromParent() {
-    mkapk_vst3_editor_close(editorHandle);
+    closeEditor();
+    EditorView::removedFromParent();
+}
+
+void VstEditorView::closeEditor() {
+    if (idleTimer) {
+        idleTimer->stop();
+        idleTimer->release();
+        idleTimer = nullptr;
+    }
+    if (isOpen) {
+        isOpen = false;
+        static_cast<VstController*>(getController())->viewClosed(this);
+        mkapk_vst3_editor_close(editorHandle);
+    }
+}
+
+void VstEditorView::onTimer(Timer* /*timer*/) {
+    mkapk_vst3_editor_idle(editorHandle);
+}
+
+void VstEditorView::parameterChanged(ParamID id, ParamValue value) {
+    mkapk_vst3_editor_parameter_changed(editorHandle, id, value);
 }

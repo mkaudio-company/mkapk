@@ -36,11 +36,12 @@ mod macos {
     use cocoa::base::{YES, id, nil};
     use cocoa::foundation::{NSPoint, NSRect, NSSize};
     use mkapk_core::{
-        CommandList, Event, Modifiers, MouseButton, MouseEvent, PaintCommand, PointerEvent, Pointf,
-        Rectf, RenderBackend, Sizef,
+        CommandList, Event, Modifiers, MouseButton, MouseEvent, PointerEvent, Pointf, Rectf,
+        RenderBackend, Sizef,
     };
     use objc::declare::ClassDecl;
-    use objc::runtime::{Class, Object, Sel};
+    use objc::rc::StrongPtr;
+    use objc::runtime::{BOOL, Class, NO, Object, Sel};
 
     use super::InputSink;
     use crate::image::ImageRegistry;
@@ -56,22 +57,34 @@ mod macos {
     /// handles that are cheap to clone (reference-counted, not deep pixel
     /// copies), so refreshing this each frame is inexpensive.
     struct PaintState {
-        commands: Vec<PaintCommand>,
+        commands: CommandList,
         size: Sizef,
         scale: f32,
         images: Option<ImageRegistry>,
         texts: Option<TextRegistry>,
         input_sink: Option<InputSink>,
+        /// Counts `set_input_sink`/`clear_input_sink` calls, so that a sink
+        /// that was replaced while it ran isn't put back.
+        input_sink_version: u32,
+    }
+
+    /// The state `attach_paint_view` stored in `view`, if it has any.
+    ///
+    /// # Safety
+    /// `view` must be a live `GuiPaintView`, and outlive the result.
+    unsafe fn paint_state<'a>(view: *const Object) -> Option<&'a RefCell<PaintState>> {
+        unsafe {
+            let state_ptr: *mut c_void = *view.as_ref()?.get_ivar(IVAR_NAME);
+            (state_ptr as *const RefCell<PaintState>).as_ref()
+        }
     }
 
     extern "C" fn draw_rect(this: &Object, _cmd: Sel, _dirty_rect: NSRect) {
         unsafe {
-            let state_ptr: *mut c_void = *this.get_ivar(IVAR_NAME);
-            if state_ptr.is_null() {
+            let Some(state) = paint_state(this) else {
                 return;
-            }
-            let cell = &*(state_ptr as *const RefCell<PaintState>);
-            let state = cell.borrow();
+            };
+            let state = state.borrow();
 
             let Some(context_class) = Class::get("NSGraphicsContext") else {
                 return;
@@ -86,11 +99,6 @@ mod macos {
             }
             let cg_context = core_graphics::context::CGContext::from_existing_context_ptr(cg_ptr);
 
-            let mut commands = CommandList::with_capacity(state.commands.len());
-            for cmd in &state.commands {
-                commands.push(*cmd);
-            }
-
             let mut backend = CoreGraphicsRenderBackend::with_registries(
                 cg_context,
                 Rectf::default(),
@@ -99,16 +107,16 @@ mod macos {
                 state.texts.as_ref(),
             );
             backend.begin(state.size);
-            backend.replay(&commands);
+            backend.replay(&state.commands);
             backend.end();
         }
     }
 
-    extern "C" fn is_flipped(_this: &Object, _cmd: Sel) -> bool {
+    extern "C" fn is_flipped(_this: &Object, _cmd: Sel) -> BOOL {
         // Keep AppKit's default (bottom-left) view coordinate system; our
         // `CoreGraphicsRenderBackend::begin` already flips to a top-left
         // origin internally for command replay.
-        false
+        NO
     }
 
     /// Converts an `NSEvent`'s window-space location into this view's
@@ -124,68 +132,85 @@ mod macos {
         }
     }
 
+    unsafe fn event_modifiers(event: id) -> Modifiers {
+        // `NSEventModifierFlags`
+        let flags: u64 = unsafe { msg_send![event, modifierFlags] };
+        Modifiers {
+            shift: flags & (1 << 17) != 0,
+            ctrl: flags & (1 << 18) != 0,
+            alt: flags & (1 << 19) != 0,
+            meta: flags & (1 << 20) != 0,
+        }
+    }
+
+    unsafe fn left_button_event(this: &Object, event: id, view_height: f32) -> MouseEvent {
+        let click_count: isize = unsafe { msg_send![event, clickCount] };
+        MouseEvent {
+            button: MouseButton::Left,
+            position: unsafe { event_position(this, event, view_height) },
+            modifiers: unsafe { event_modifiers(event) },
+            click_count: click_count.max(1) as u32,
+        }
+    }
+
+    /// Passes the event `make_event` builds (from the view's height) to the
+    /// input sink.
+    ///
+    /// The sink may repaint, replace itself, or close the view, so nothing
+    /// stays borrowed while it runs, and the view is kept alive.
+    ///
+    /// # Safety
+    /// `this` must be a live `GuiPaintView`.
+    unsafe fn dispatch(this: &Object, make_event: impl FnOnce(f32) -> Event) {
+        unsafe {
+            let _view = StrongPtr::retain(this as *const Object as *mut Object);
+            let Some(state) = paint_state(this) else {
+                return;
+            };
+            let (sink, version, height) = {
+                let mut state = state.borrow_mut();
+                (
+                    state.input_sink.take(),
+                    state.input_sink_version,
+                    state.size.height,
+                )
+            };
+            let Some(mut sink) = sink else {
+                return;
+            };
+            let _ = sink(make_event(height));
+
+            let mut state = state.borrow_mut();
+            if state.input_sink_version == version {
+                state.input_sink = Some(sink);
+            }
+        }
+    }
+
     extern "C" fn mouse_down(this: &Object, _cmd: Sel, event: id) {
         unsafe {
-            let state_ptr: *mut c_void = *this.get_ivar(IVAR_NAME);
-            if state_ptr.is_null() {
-                return;
-            }
-            let cell = &*(state_ptr as *const RefCell<PaintState>);
-            let size = cell.borrow().size;
-            let position = event_position(this, event, size.height);
-            let click_count: isize = msg_send![event, clickCount];
-
-            let mut state = cell.borrow_mut();
-            if let Some(sink) = state.input_sink.as_mut() {
-                let _ = sink(Event::MouseDown(MouseEvent {
-                    button: MouseButton::Left,
-                    position,
-                    modifiers: Modifiers::default(),
-                    click_count: click_count.max(1) as u32,
-                }));
-            }
+            dispatch(this, |height| {
+                Event::MouseDown(left_button_event(this, event, height))
+            });
         }
     }
 
     extern "C" fn mouse_dragged(this: &Object, _cmd: Sel, event: id) {
         unsafe {
-            let state_ptr: *mut c_void = *this.get_ivar(IVAR_NAME);
-            if state_ptr.is_null() {
-                return;
-            }
-            let cell = &*(state_ptr as *const RefCell<PaintState>);
-            let size = cell.borrow().size;
-            let position = event_position(this, event, size.height);
-
-            let mut state = cell.borrow_mut();
-            if let Some(sink) = state.input_sink.as_mut() {
-                let _ = sink(Event::MouseMove(PointerEvent {
-                    position,
-                    modifiers: Modifiers::default(),
-                }));
-            }
+            dispatch(this, |height| {
+                Event::MouseMove(PointerEvent {
+                    position: event_position(this, event, height),
+                    modifiers: event_modifiers(event),
+                })
+            });
         }
     }
 
     extern "C" fn mouse_up(this: &Object, _cmd: Sel, event: id) {
         unsafe {
-            let state_ptr: *mut c_void = *this.get_ivar(IVAR_NAME);
-            if state_ptr.is_null() {
-                return;
-            }
-            let cell = &*(state_ptr as *const RefCell<PaintState>);
-            let size = cell.borrow().size;
-            let position = event_position(this, event, size.height);
-
-            let mut state = cell.borrow_mut();
-            if let Some(sink) = state.input_sink.as_mut() {
-                let _ = sink(Event::MouseUp(MouseEvent {
-                    button: MouseButton::Left,
-                    position,
-                    modifiers: Modifiers::default(),
-                    click_count: 1,
-                }));
-            }
+            dispatch(this, |height| {
+                Event::MouseUp(left_button_event(this, event, height))
+            });
         }
     }
 
@@ -215,7 +240,7 @@ mod macos {
                 );
                 decl.add_method(
                     sel!(isFlipped),
-                    is_flipped as extern "C" fn(&Object, Sel) -> bool,
+                    is_flipped as extern "C" fn(&Object, Sel) -> BOOL,
                 );
                 decl.add_method(
                     sel!(mouseDown:),
@@ -255,12 +280,13 @@ mod macos {
             }
 
             let state = Box::new(RefCell::new(PaintState {
-                commands: Vec::new(),
+                commands: CommandList::new(),
                 size,
                 scale: 1.0,
                 images: None,
                 texts: None,
                 input_sink: None,
+                input_sink_version: 0,
             }));
             let state_ptr = Box::into_raw(state) as *mut c_void;
             let view_ref: &mut Object = &mut *view;
@@ -290,20 +316,11 @@ mod macos {
         images: Option<&ImageRegistry>,
         texts: Option<&TextRegistry>,
     ) -> Option<()> {
-        if view.is_null() {
-            return None;
-        }
+        let view = view as *mut Object;
         unsafe {
-            let view = view as *mut Object;
-            let state_ptr: *mut c_void = *(&*view).get_ivar(IVAR_NAME);
-            if state_ptr.is_null() {
-                return None;
-            }
-            let cell = &*(state_ptr as *const RefCell<PaintState>);
             {
-                let mut state = cell.borrow_mut();
-                state.commands.clear();
-                state.commands.extend(commands.iter().copied());
+                let mut state = paint_state(view)?.borrow_mut();
+                state.commands.clone_from(commands);
                 state.size = size;
                 state.scale = scale;
                 state.images = images.cloned();
@@ -314,22 +331,21 @@ mod macos {
         Some(())
     }
 
+    fn replace_input_sink(view: *mut c_void, sink: Option<InputSink>) -> Option<()> {
+        let previous = {
+            let mut state = unsafe { paint_state(view as *const Object) }?.borrow_mut();
+            state.input_sink_version = state.input_sink_version.wrapping_add(1);
+            std::mem::replace(&mut state.input_sink, sink)
+        };
+        // Dropped after the borrow ends: this runs the sink's own `Drop` code.
+        drop(previous);
+        Some(())
+    }
+
     /// Installs the callback that `mouseDown:`/`mouseDragged:`/`mouseUp:`
     /// forward converted events to. Replaces any previously installed sink.
     pub fn set_input_sink(view: *mut c_void, sink: InputSink) -> Option<()> {
-        if view.is_null() {
-            return None;
-        }
-        unsafe {
-            let view = view as *mut Object;
-            let state_ptr: *mut c_void = *(&*view).get_ivar(IVAR_NAME);
-            if state_ptr.is_null() {
-                return None;
-            }
-            let cell = &*(state_ptr as *const RefCell<PaintState>);
-            cell.borrow_mut().input_sink = Some(sink);
-        }
-        Some(())
+        replace_input_sink(view, Some(sink))
     }
 
     /// Drops the installed input sink, if any, so `mouseDown:`/
@@ -338,19 +354,7 @@ mod macos {
     /// state (e.g. the owning editor) is dropped, since the sink may hold a
     /// raw pointer back to it.
     pub fn clear_input_sink(view: *mut c_void) -> Option<()> {
-        if view.is_null() {
-            return None;
-        }
-        unsafe {
-            let view = view as *mut Object;
-            let state_ptr: *mut c_void = *(&*view).get_ivar(IVAR_NAME);
-            if state_ptr.is_null() {
-                return None;
-            }
-            let cell = &*(state_ptr as *const RefCell<PaintState>);
-            cell.borrow_mut().input_sink = None;
-        }
-        Some(())
+        replace_input_sink(view, None)
     }
 
     /// Resizes the child paint view's frame to match a new parent/editor
@@ -409,4 +413,77 @@ pub fn update_paint_view(
 #[cfg(not(target_os = "macos"))]
 pub fn resize_paint_view(_view: *mut core::ffi::c_void, _size: Sizef) -> Option<()> {
     None
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use cocoa::base::{id, nil};
+    use cocoa::foundation::{NSPoint, NSRect, NSSize};
+    use mkapk_core::{Color, CommandList, Event, EventResponse, PaintCommand, Pointf, Sizef};
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    const SHIFT: u64 = 1 << 17;
+
+    /// Sends `mouseDown:` at window position (3, 4) with Shift held.
+    unsafe fn click(view: id) {
+        unsafe {
+            let event: id = msg_send![class!(NSEvent),
+                mouseEventWithType: 1u64
+                location: NSPoint::new(3.0, 4.0)
+                modifierFlags: SHIFT
+                timestamp: 0.0f64
+                windowNumber: 0isize
+                context: nil
+                eventNumber: 0isize
+                clickCount: 2isize
+                pressure: 1.0f32];
+            let _: () = msg_send![view, mouseDown: event];
+        }
+    }
+
+    #[test]
+    fn input_sink_may_repaint_and_remove_itself() {
+        let size = Sizef::new(20.0, 10.0);
+        unsafe {
+            let parent: id = msg_send![class!(NSView), alloc];
+            let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(20.0, 10.0));
+            let parent: id = msg_send![parent, initWithFrame: frame];
+            let view = attach_paint_view(parent as *mut _, size).unwrap();
+
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let seen = events.clone();
+            let clear = Rc::new(Cell::new(false));
+            let clear_now = clear.clone();
+            let sink: InputSink = Box::new(move |event| {
+                let mut commands = CommandList::new();
+                commands.push(PaintCommand::Clear {
+                    color: Color::new(1, 2, 3, 255),
+                });
+                update_paint_view(view, size, 1.0, &commands, None, None).unwrap();
+                if clear_now.get() {
+                    clear_input_sink(view).unwrap();
+                }
+                seen.borrow_mut().push(event);
+                EventResponse::Handled
+            });
+            set_input_sink(view, sink).unwrap();
+
+            click(view as id);
+            clear.set(true);
+            click(view as id);
+            click(view as id);
+
+            let events = events.borrow();
+            assert_eq!(events.len(), 2);
+            let Event::MouseDown(event) = &events[0] else {
+                panic!("expected a mouse down");
+            };
+            assert_eq!(event.position, Pointf::new(3.0, 6.0));
+            assert_eq!(event.click_count, 2);
+            assert!(event.modifiers.shift && !event.modifiers.meta);
+            let _: () = msg_send![parent, release];
+        }
+    }
 }

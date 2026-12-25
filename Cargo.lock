@@ -720,7 +720,7 @@ dependencies = [
 
 [[package]]
 name = "gain-plugin"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "mkapk-aax",
  "mkapk-au",
@@ -1047,7 +1047,7 @@ dependencies = [
 
 [[package]]
 name = "mkapk-aax"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "mkapk-core",
  "mkapk-host",
@@ -1056,14 +1056,14 @@ dependencies = [
 
 [[package]]
 name = "mkapk-accessibility"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "mkapk-core",
 ]
 
 [[package]]
 name = "mkapk-au"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "au-sys",
  "cocoa",
@@ -1076,14 +1076,14 @@ dependencies = [
 
 [[package]]
 name = "mkapk-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "criterion",
 ]
 
 [[package]]
 name = "mkapk-host"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "mkapk-core",
@@ -1091,7 +1091,7 @@ dependencies = [
 
 [[package]]
 name = "mkapk-mac"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "cocoa",
  "core-foundation 0.10.1",
@@ -1105,7 +1105,7 @@ dependencies = [
 
 [[package]]
 name = "mkapk-res"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "image",
  "mkapk-core",
@@ -1116,7 +1116,7 @@ dependencies = [
 
 [[package]]
 name = "mkapk-standalone"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "cocoa",
  "cpal",
@@ -1134,7 +1134,7 @@ dependencies = [
 
 [[package]]
 name = "mkapk-test-host"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "cocoa",
  "core-graphics 0.24.0",
@@ -1149,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "mkapk-vst3"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "mkapk-core",
  "mkapk-host",
@@ -1157,7 +1157,7 @@ dependencies = [
 
 [[package]]
 name = "mkapk-widgets"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "mkapk-core",
  "mkapk-host",
@@ -1165,7 +1165,7 @@ dependencies = [
 
 [[package]]
 name = "mkapk-win32"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "mkapk-core",
  "mkapk-host",
@@ -1175,9 +1175,9 @@ dependencies = [
 
 [[package]]
 name = "mkgraphic"
-version = "0.3.1"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a323d4ae2d413173a0bb1a6c75f6d45c32a0bb15360c55ec2eb8be2b89a54c2c"
+checksum = "1f620383532a71d8217a09e51898aa36585760f25aa08fa84a5378283ee5dfea"
 dependencies = [
  "bitflags 2.13.0",
  "block2 0.5.1",
@@ -1185,14 +1185,19 @@ dependencies = [
  "core-graphics 0.23.2",
  "fontdb 0.16.2",
  "foreign-types",
+ "libc",
  "log",
  "objc2 0.5.2",
  "objc2-app-kit",
  "objc2-foundation",
+ "pulldown-cmark",
  "rustybuzz 0.12.1",
  "smallvec",
+ "streaming-iterator",
  "thiserror",
  "tiny-skia 0.11.4",
+ "tree-sitter",
+ "tree-sitter-rust",
  "ttf-parser 0.20.0",
  "windows 0.52.0",
  "winres",
@@ -1580,6 +1585,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulldown-cmark"
+version = "0.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f86ba2052aebccc42cbbb3ed234b8b13ce76f75c3551a303cb2bcffcff12bb14"
+dependencies = [
+ "bitflags 2.13.0",
+ "memchr",
+ "unicase",
+]
+
+[[package]]
 name = "pxfm"
 version = "0.1.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1888,6 +1904,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 
 [[package]]
+name = "streaming-iterator"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b2231b7c3057d5e4ad0156fb3dc807d900806020c5ffa3ee6ff2c8c76fb8520"
+
+[[package]]
 name = "strict-num"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2054,6 +2076,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "tree-sitter"
+version = "0.24.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5387dffa7ffc7d2dae12b50c6f7aab8ff79d6210147c6613561fc3d474c6f75"
+dependencies = [
+ "cc",
+ "regex",
+ "regex-syntax",
+ "streaming-iterator",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-language"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009994f150cc0cd50ff54917d5bc8bffe8cad10ca10d81c34da2ec421ae61782"
+
+[[package]]
+name = "tree-sitter-rust"
+version = "0.23.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca8ccb3e3a3495c8a943f6c3fd24c3804c471fd7f4f16087623c7fa4c0068e8a"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
 name = "ttf-parser"
 version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2067,6 +2118,12 @@ checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 dependencies = [
  "core_maths",
 ]
+
+[[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
 name = "unicode-bidi"
@@ -2632,7 +2689,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "zerocopy"

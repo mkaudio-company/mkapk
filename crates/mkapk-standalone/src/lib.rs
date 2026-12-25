@@ -19,12 +19,12 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use mkapk_core::Sizef;
 use mkapk_host::{
-    EditorHost, LockFreeParameterGateway, MidiEventQueue, MidiMessage, NormalizedValue,
-    ParameterGateway, ParameterId, PeakMeter, PluginEditor, Processor, apply_pending_midi,
-    apply_pending_parameters,
+    ChannelBuffers, EditorHost, LockFreeParameterGateway, MidiEventQueue, MidiMessage,
+    NormalizedValue, ParameterGateway, ParameterId, PeakMeter, PluginEditor, Processor,
+    apply_pending_midi, apply_pending_parameters,
 };
 use ringbuf::HeapRb;
-use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
 
 #[cfg(target_os = "macos")]
 #[macro_use]
@@ -125,7 +125,7 @@ pub fn run<P, E>(
     // platform still uses mkapk-test-host's own window creation.
     #[cfg(target_os = "macos")]
     let (window, parent_handle) =
-        main_window::MainWindow::create("Gain", config.width, config.height);
+        main_window::MainWindow::create(&app_name(), config.width, config.height);
     #[cfg(not(target_os = "macos"))]
     let (window, parent_handle) = mkapk_test_host::create_host_window(config.width, config.height);
 
@@ -151,10 +151,19 @@ pub fn run<P, E>(
     window.destroy();
 }
 
+/// The name of the running application, for the window title.
+#[cfg(target_os = "macos")]
+fn app_name() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| Some(path.file_stem()?.to_str()?.to_owned()))
+        .unwrap_or_else(|| "mkapk".to_owned())
+}
+
 /// Maximum frames processed per `Processor::process` call. cpal callback
-/// buffer sizes can vary by host/device; the reusable scratch buffers below
-/// are sized to this and larger callback buffers are simply capped (the
-/// remainder is zero-filled) rather than growing allocations at run time.
+/// buffer sizes can vary by host/device; the reusable scratch buffers are
+/// sized to this, and larger callback buffers are processed in several blocks
+/// rather than growing allocations at run time.
 const MAX_BLOCK_SIZE: usize = 4096;
 
 /// Both `cpal` streams plus the real MIDI input connection (if any) behind
@@ -222,8 +231,6 @@ where
     let output_channels = output_stream_config.channels as usize;
     processor.prepare(sample_rate, MAX_BLOCK_SIZE);
 
-    let wanted_input_channels = processor.channel_layout().input_channels as usize;
-
     // Only open a MIDI input port at all when the processor actually wants
     // MIDI -- an effect with no use for it shouldn't pay for a MIDI input
     // thread or claim a system MIDI port it never reads.
@@ -240,7 +247,7 @@ where
     // Try to open a real capture stream matching the output's sample rate.
     // If none was selected, or the selected device can't supply that rate,
     // real capture is skipped entirely and a quiet test tone fills `inputs`
-    // instead (see the `else` branch in the output callback below), so the
+    // instead (see `BlockRenderer::read_input`), so the
     // processing pipeline stays audible end-to-end regardless.
     let input_setup = input_device.as_ref().and_then(|device| {
         let supported = device.default_input_config().ok()?;
@@ -271,7 +278,13 @@ where
                     // is sized generously, so overflow only happens if the
                     // output thread has stalled, in which case losing a
                     // few samples is preferable to stalling capture too.
-                    let _ = producer.push_slice(data);
+                    // Only whole frames may be dropped, or every later sample
+                    // would end up in the wrong channel.
+                    let _ = producer.push_slice(whole_frames(
+                        data,
+                        channels,
+                        producer.vacant_len(),
+                    ));
                 },
                 err_fn,
                 None,
@@ -281,87 +294,23 @@ where
         Some((stream, consumer, channels))
     });
 
-    let (input_stream, mut input_consumer, captured_input_channels) = match input_setup {
-        Some((stream, consumer, channels)) => (Some(stream), Some(consumer), channels),
-        None => (None, None, 0),
+    let (input_stream, capture) = match input_setup {
+        Some((stream, consumer, channels)) => (Some(stream), Some((consumer, channels))),
+        None => (None, None),
     };
 
-    let mut input_scratch = vec![vec![0.0_f32; MAX_BLOCK_SIZE]; wanted_input_channels.max(1)];
-    let mut interleaved_scratch = vec![0.0_f32; MAX_BLOCK_SIZE * captured_input_channels.max(1)];
-    let mut output_scratch = vec![vec![0.0_f32; MAX_BLOCK_SIZE]; output_channels.max(1)];
-    let mut tone_phase = 0.0_f32;
-    let tone_increment = 220.0 * core::f32::consts::TAU / sample_rate as f32;
-
+    let mut renderer = BlockRenderer::new(processor, output_channels, capture, sample_rate);
     let err_fn = |err| eprintln!("mkapk-standalone: audio stream error: {err}");
 
     let output_stream = output_device
         .build_output_stream(
             &output_stream_config,
             move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                apply_pending_parameters(&gateway, &mut processor);
+                apply_pending_parameters(&gateway, &mut renderer.processor);
                 if let Some(queue) = midi_queue.as_ref() {
-                    apply_pending_midi(queue, &mut processor);
+                    apply_pending_midi(queue, &mut renderer.processor);
                 }
-
-                let channels = output_channels.max(1);
-                let frames = (data.len() / channels).min(MAX_BLOCK_SIZE);
-
-                if let Some(consumer) = input_consumer.as_mut() {
-                    let wanted_samples = frames * captured_input_channels.max(1);
-                    let interleaved = &mut interleaved_scratch[..wanted_samples];
-                    let filled = consumer.pop_slice(interleaved);
-                    // Zero-fill whatever the ring buffer couldn't supply
-                    // yet (e.g. right after the stream starts) instead of
-                    // reusing stale samples.
-                    interleaved[filled..].fill(0.0);
-
-                    for (ch, channel_scratch) in input_scratch.iter_mut().enumerate() {
-                        let source_ch = ch.min(captured_input_channels.saturating_sub(1));
-                        for (frame, sample) in channel_scratch.iter_mut().take(frames).enumerate() {
-                            *sample = interleaved[frame * captured_input_channels + source_ch];
-                        }
-                    }
-                } else {
-                    for sample_slot in input_scratch[0].iter_mut().take(frames) {
-                        *sample_slot = tone_phase.sin() * 0.05;
-                        tone_phase += tone_increment;
-                        if tone_phase > core::f32::consts::TAU {
-                            tone_phase -= core::f32::consts::TAU;
-                        }
-                    }
-                    if wanted_input_channels > 1 {
-                        let (first, rest) = input_scratch.split_at_mut(1);
-                        for other in rest {
-                            other[..frames].copy_from_slice(&first[0][..frames]);
-                        }
-                    }
-                }
-
-                {
-                    let inputs: Vec<&[f32]> =
-                        input_scratch.iter().map(|buf| &buf[..frames]).collect();
-                    let mut outputs: Vec<&mut [f32]> = output_scratch
-                        .iter_mut()
-                        .map(|buf| &mut buf[..frames])
-                        .collect();
-                    processor.process(&inputs, &mut outputs);
-                }
-
-                let peak = output_scratch
-                    .iter()
-                    .flat_map(|channel| channel[..frames].iter())
-                    .fold(0.0_f32, |max, &sample| max.max(sample.abs()));
-                meter.write(peak);
-
-                for (frame_idx, frame) in data.chunks_mut(channels).enumerate() {
-                    for (ch, sample) in frame.iter_mut().enumerate() {
-                        *sample = if frame_idx < frames {
-                            output_scratch[ch][frame_idx]
-                        } else {
-                            0.0
-                        };
-                    }
-                }
+                meter.write(renderer.render(data));
             },
             err_fn,
             None,
@@ -374,4 +323,182 @@ where
         input: input_stream,
         midi_input,
     })
+}
+
+/// The longest run of complete `channels`-sample frames of `data` that fits
+/// into `space` samples.
+fn whole_frames(data: &[f32], channels: usize, space: usize) -> &[f32] {
+    let channels = channels.max(1);
+    &data[..data.len().min(space) / channels * channels]
+}
+
+/// Renders interleaved device buffers of any length through a processor, in
+/// blocks of at most [`MAX_BLOCK_SIZE`] frames, without allocating.
+struct BlockRenderer<P, C> {
+    processor: P,
+    device_channels: usize,
+    /// Interleaved captured samples and their channel count; `None` feeds the
+    /// processor a test tone.
+    capture: Option<(C, usize)>,
+    interleaved: Vec<f32>,
+    inputs: Vec<Vec<f32>>,
+    outputs: Vec<Vec<f32>>,
+    tone_phase: f32,
+    tone_increment: f32,
+}
+
+impl<P: Processor, C: Consumer<Item = f32>> BlockRenderer<P, C> {
+    fn new(
+        processor: P,
+        device_channels: usize,
+        capture: Option<(C, usize)>,
+        sample_rate: f64,
+    ) -> Self {
+        let layout = processor.channel_layout();
+        let captured_channels = capture.as_ref().map_or(0, |(_, channels)| *channels);
+        Self {
+            processor,
+            device_channels: device_channels.max(1),
+            capture,
+            interleaved: vec![0.0; MAX_BLOCK_SIZE * captured_channels],
+            inputs: vec![vec![0.0; MAX_BLOCK_SIZE]; layout.input_channels as usize],
+            outputs: vec![vec![0.0; MAX_BLOCK_SIZE]; layout.output_channels as usize],
+            tone_phase: 0.0,
+            tone_increment: 220.0 * core::f32::consts::TAU / sample_rate as f32,
+        }
+    }
+
+    /// Fills `data` and returns the peak level of what was rendered.
+    fn render(&mut self, data: &mut [f32]) -> f32 {
+        let mut peak = 0.0_f32;
+        for block in data.chunks_mut(MAX_BLOCK_SIZE * self.device_channels) {
+            peak = peak.max(self.render_block(block));
+        }
+        peak
+    }
+
+    fn render_block(&mut self, block: &mut [f32]) -> f32 {
+        let frames = block.len() / self.device_channels;
+        self.read_input(frames);
+
+        let mut buffers = ChannelBuffers::new(
+            self.inputs.iter().map(|channel| &channel[..frames]),
+            self.outputs.iter_mut().map(|channel| {
+                let channel = &mut channel[..frames];
+                channel.fill(0.0);
+                channel
+            }),
+        );
+        buffers.process(&mut self.processor);
+        let peak = buffers.output_peak();
+
+        // A device with more channels than the processor repeats the last one,
+        // so that a mono processor is heard on both speakers.
+        for (index, frame) in block.chunks_mut(self.device_channels).enumerate() {
+            for (ch, sample) in frame.iter_mut().enumerate() {
+                *sample = match self.outputs.len() {
+                    0 => 0.0,
+                    count => self.outputs[ch.min(count - 1)][index],
+                };
+            }
+        }
+        peak
+    }
+
+    fn read_input(&mut self, frames: usize) {
+        match self.capture.as_mut() {
+            Some((consumer, channels)) => {
+                let channels = *channels;
+                let interleaved = &mut self.interleaved[..frames * channels];
+                let filled = consumer.pop_slice(interleaved);
+                // Zero-fill whatever the ring buffer couldn't supply yet
+                // (e.g. right after the stream starts) instead of reusing
+                // stale samples.
+                interleaved[filled..].fill(0.0);
+                for (ch, input) in self.inputs.iter_mut().enumerate() {
+                    let source = ch.min(channels.saturating_sub(1));
+                    for (sample, frame) in input.iter_mut().zip(interleaved.chunks_exact(channels))
+                    {
+                        *sample = frame[source];
+                    }
+                }
+            }
+            None => {
+                let Some((first, rest)) = self.inputs.split_first_mut() else {
+                    return;
+                };
+                for sample in &mut first[..frames] {
+                    *sample = self.tone_phase.sin() * 0.05;
+                    self.tone_phase =
+                        (self.tone_phase + self.tone_increment) % core::f32::consts::TAU;
+                }
+                for other in rest {
+                    other[..frames].copy_from_slice(&first[..frames]);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mkapk_host::{ChannelLayout, ParameterInfo};
+    use ringbuf::HeapCons;
+
+    /// Copies its inputs, or outputs ones if it has none.
+    struct Copy(ChannelLayout);
+
+    impl Processor for Copy {
+        fn prepare(&mut self, _sample_rate: f64, _max_block_size: usize) {}
+        fn process(&mut self, inputs: &[&[f32]], outputs: &mut [&mut [f32]]) {
+            assert_eq!(inputs.len(), self.0.input_channels as usize);
+            for (ch, output) in outputs.iter_mut().enumerate() {
+                assert!(output.len() <= MAX_BLOCK_SIZE);
+                match inputs.get(ch) {
+                    Some(input) => output.copy_from_slice(input),
+                    None => output.fill(1.0),
+                }
+            }
+        }
+        fn reset(&mut self) {}
+        fn channel_layout(&self) -> ChannelLayout {
+            self.0
+        }
+        fn parameters(&self) -> &[ParameterInfo] {
+            &[]
+        }
+        fn set_parameter(&mut self, _id: ParameterId, _value: NormalizedValue) {}
+        fn parameter_value(&self, _id: ParameterId) -> NormalizedValue {
+            NormalizedValue::new(0.0)
+        }
+    }
+
+    fn layout(input_channels: u32, output_channels: u32) -> ChannelLayout {
+        ChannelLayout {
+            input_channels,
+            output_channels,
+        }
+    }
+
+    #[test]
+    fn long_buffers_are_rendered_to_the_end() {
+        let mut renderer =
+            BlockRenderer::<_, HeapCons<f32>>::new(Copy(layout(0, 1)), 2, None, 48_000.0);
+        let mut data = vec![0.0; (MAX_BLOCK_SIZE * 2 + 100) * 2];
+        assert_eq!(renderer.render(&mut data), 1.0);
+        assert!(data.iter().all(|&sample| sample == 1.0));
+    }
+
+    #[test]
+    fn captured_channels_stay_in_order() {
+        let (mut producer, consumer) = HeapRb::<f32>::new(7).split();
+        // Three frames fit; the fourth must be dropped whole.
+        let captured = [1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0, -4.0];
+        producer.push_slice(whole_frames(&captured, 2, producer.vacant_len()));
+        let mut renderer = BlockRenderer::new(Copy(layout(2, 2)), 2, Some((consumer, 2)), 48_000.0);
+        let mut data = [9.0; 8];
+        renderer.render(&mut data);
+        assert_eq!(data, [1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 0.0, 0.0]);
+    }
 }

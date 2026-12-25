@@ -58,10 +58,11 @@ use std::mem;
 use std::path::Path;
 use std::sync::Arc;
 
+use mkapk_core::{EventResponse, MouseEvent, PointerEvent, Sizef};
 use mkapk_host::{
-    LockFreeParameterGateway, MidiEventQueue, MidiMessage, NormalizedValue, ParameterGateway,
-    ParameterId, ParameterInfo, PeakMeter, PluginEditor, Processor, apply_pending_midi,
-    apply_pending_parameters,
+    ChannelBuffers, EditorHost, LockFreeParameterGateway, MidiEventQueue, MidiMessage,
+    NormalizedValue, ParameterGateway, ParameterId, ParameterInfo, ParentWindowHandle, PeakMeter,
+    PluginEditor, Processor, SizeConstraints, apply_pending_midi, apply_pending_parameters,
 };
 
 /// A custom, non-Apple-reserved property ID (Apple's own IDs top out in the
@@ -85,14 +86,13 @@ struct AuInstance {
     state: AuState,
 }
 
-type EditorFactory =
-    Box<dyn FnOnce(Arc<LockFreeParameterGateway>, PeakMeter) -> Box<dyn PluginEditor>>;
+type EditorFactory = Box<dyn Fn(Arc<LockFreeParameterGateway>, PeakMeter) -> Box<dyn PluginEditor>>;
 
 struct AuState {
     processor: Box<dyn Processor>,
     gateway: Arc<LockFreeParameterGateway>,
     meter: PeakMeter,
-    make_editor: Option<EditorFactory>,
+    make_editor: EditorFactory,
     parameters: Vec<ParameterInfo>,
     sample_rate: f64,
     max_frames: u32,
@@ -118,11 +118,13 @@ struct AuState {
 }
 
 impl AuState {
+    fn has_parameter(&self, id: ParameterId) -> bool {
+        self.parameters.iter().any(|param| param.id == id)
+    }
+
     fn resize_scratch(&mut self) {
-        self.input_buffers = InputBufferList::new(
-            self.input_channels.max(1) as usize,
-            self.max_frames as usize,
-        );
+        self.input_buffers =
+            InputBufferList::new(self.input_channels as usize, self.max_frames as usize);
         self.output_scratch = vec![
             vec![0.0_f32; self.max_frames.max(1) as usize];
             self.output_channels.max(1) as usize
@@ -208,17 +210,17 @@ struct RenderNotify {
 /// buffer sized for the real channel count and casts into it, rather than
 /// using `au_sys::AudioBufferList` directly (which only has room for one).
 struct InputBufferList {
-    storage: Vec<u8>,
+    // `u64` for the alignment that `AudioBufferList`'s pointers need.
+    storage: Vec<u64>,
     channel_data: Vec<Vec<f32>>,
 }
 
 impl InputBufferList {
     fn new(channels: usize, max_frames: usize) -> Self {
-        let channels = channels.max(1);
         let size = mem::size_of::<au_sys::AudioBufferList>()
             + channels.saturating_sub(1) * mem::size_of::<au_sys::AudioBuffer>();
         Self {
-            storage: vec![0u8; size],
+            storage: vec![0u64; size.div_ceil(mem::size_of::<u64>())],
             channel_data: vec![vec![0.0_f32; max_frames.max(1)]; channels],
         }
     }
@@ -508,23 +510,13 @@ unsafe extern "C" fn au_initialize(self_ptr: *mut c_void) -> au_sys::OSStatus {
     state
         .processor
         .prepare(state.sample_rate, state.max_frames as usize);
-    // On the *first* Initialize, the gateway has no value yet for any
-    // parameter, so seed it from the processor's own default -- this is
-    // also what lets `au_get_parameter` read the gateway instead of
-    // `processor` directly (see its doc comment). On a *later*
-    // re-Initialize (hosts do this, e.g. auval's "retain value across
-    // reset and initialization" check), the gateway already holds
-    // whatever the user/host last set, so push *that* into `processor`
-    // instead -- overwriting it from `processor` unconditionally, as an
-    // earlier version of this code did, clobbered the user's last-set
-    // value back to the plugin's default on every re-Initialize.
+    // The gateway holds whatever the user or host last set (or the default
+    // `create_instance` seeded), also before a *re*-Initialize -- see auval's
+    // "retain value across reset and initialization" check -- so it always
+    // wins over the processor's own state.
     for param in &state.parameters {
-        match state.gateway.get_normalized(param.id) {
-            Some(value) => state.processor.set_parameter(param.id, value),
-            None => {
-                let value = state.processor.parameter_value(param.id);
-                state.gateway.set_normalized(param.id, value);
-            }
+        if let Some(value) = state.gateway.get_normalized(param.id) {
+            state.processor.set_parameter(param.id, value);
         }
     }
     state.resize_scratch();
@@ -823,9 +815,13 @@ unsafe extern "C" fn au_set_parameter(
         return au_sys::kAudioUnitErr_InvalidScope;
     }
     let state = unsafe { &(*(self_ptr as *const AuInstance)).state };
+    let id = ParameterId(in_id);
+    if !state.has_parameter(id) {
+        return au_sys::kAudioUnitErr_InvalidParameter;
+    }
     state
         .gateway
-        .set_normalized(ParameterId(in_id), NormalizedValue::new(in_value as f64));
+        .set_normalized(id, NormalizedValue::new(in_value as f64));
     au_sys::noErr
 }
 
@@ -941,40 +937,34 @@ unsafe extern "C" fn au_render(
             buffer.mDataByteSize = (frames * mem::size_of::<f32>()) as u32;
         }
     }
-    // SAFETY: every buffer's `mData` is now non-null (either host-provided
-    // or just filled in above from `output_scratch`, which is sized to
-    // `max_frames >= frames`).
-    let mut outputs: Vec<&mut [f32]> = out_buffers
-        .iter_mut()
-        .map(|buffer| unsafe { std::slice::from_raw_parts_mut(buffer.mData as *mut f32, frames) })
-        .collect();
-
-    let inputs: Vec<&[f32]> = state
+    let inputs = state
         .input_buffers
         .channel_data
         .iter()
-        .map(|channel| &channel[..frames])
-        .collect();
-
+        .map(|channel| &channel[..frames]);
+    // SAFETY: every `mData` that is not null holds `frames` samples: it is
+    // either host-provided or was just filled in from `output_scratch`, which
+    // is sized to `max_frames >= frames`. Buffers beyond our own channel
+    // count can still be null and are passed on as empty.
+    let outputs = out_buffers.iter_mut().map(|buffer| unsafe {
+        if buffer.mData.is_null() {
+            &mut [][..]
+        } else {
+            std::slice::from_raw_parts_mut(buffer.mData as *mut f32, frames)
+        }
+    });
+    let mut buffers = ChannelBuffers::new(inputs, outputs);
     if state.bypassed {
         // Passing straight through (rather than still calling `process`
         // and discarding the result) is what `kAudioUnitProperty_BypassEffect`
         // is for: hosts use it to get a guaranteed-transparent path, which
         // for some processors (e.g. ones with internal state/latency)
         // differs from what running the real DSP at unity would produce.
-        for (input, output) in inputs.iter().zip(outputs.iter_mut()) {
-            let len = input.len().min(output.len());
-            output[..len].copy_from_slice(&input[..len]);
-        }
+        buffers.bypass();
     } else {
-        state.processor.process(&inputs, &mut outputs);
+        buffers.process(&mut *state.processor);
     }
-
-    let peak = outputs
-        .iter()
-        .flat_map(|channel| channel.iter())
-        .fold(0.0_f32, |max, &sample| max.max(sample.abs()));
-    state.meter.write(peak);
+    state.meter.write(buffers.output_peak());
 
     state.call_render_notifies(
         base_flags | au_sys::kAudioUnitRenderAction_PostRender,
@@ -1116,7 +1106,8 @@ unsafe extern "C" fn au_schedule_parameters(
     let state = unsafe { &mut (*(self_ptr as *mut AuInstance)).state };
     let events = unsafe { std::slice::from_raw_parts(events, num_events as usize) };
     for event in events {
-        if event.scope != au_sys::kAudioUnitScope_Global {
+        let id = ParameterId(event.parameter);
+        if event.scope != au_sys::kAudioUnitScope_Global || !state.has_parameter(id) {
             continue;
         }
         let value = unsafe {
@@ -1126,10 +1117,9 @@ unsafe extern "C" fn au_schedule_parameters(
                 event.event_values.immediate.value
             }
         };
-        state.gateway.set_normalized(
-            ParameterId(event.parameter),
-            NormalizedValue::new(value as f64),
-        );
+        state
+            .gateway
+            .set_normalized(id, NormalizedValue::new(value as f64));
     }
     au_sys::noErr
 }
@@ -1276,18 +1266,24 @@ pub fn create_instance<F>(
     make_editor: F,
 ) -> *mut au_sys::AudioComponentPlugInInterface
 where
-    F: FnOnce(Arc<LockFreeParameterGateway>, PeakMeter) -> Box<dyn PluginEditor> + 'static,
+    F: Fn(Arc<LockFreeParameterGateway>, PeakMeter) -> Box<dyn PluginEditor> + 'static,
 {
     let processor = make_processor();
     let layout = processor.channel_layout();
     let midi_queue = processor.accepts_midi().then(MidiEventQueue::default);
     const DEFAULT_MAX_FRAMES: u32 = 512;
 
+    // Hosts may read parameters before `Initialize`.
+    let gateway = Arc::new(LockFreeParameterGateway::default());
+    for param in &parameters {
+        gateway.set_normalized(param.id, processor.parameter_value(param.id));
+    }
+
     let state = AuState {
         processor,
-        gateway: Arc::new(LockFreeParameterGateway::default()),
+        gateway,
         meter: PeakMeter::new(),
-        make_editor: Some(Box::new(make_editor)),
+        make_editor: Box::new(make_editor),
         parameters,
         sample_rate: 44_100.0,
         max_frames: DEFAULT_MAX_FRAMES,
@@ -1298,7 +1294,7 @@ where
         input_render_callback: None,
         connection: None,
         input_buffers: InputBufferList::new(
-            layout.input_channels.max(1) as usize,
+            layout.input_channels as usize,
             DEFAULT_MAX_FRAMES as usize,
         ),
         output_scratch: vec![
@@ -1324,15 +1320,12 @@ where
     Box::into_raw(instance) as *mut au_sys::AudioComponentPlugInInterface
 }
 
-/// Consumes the stored editor factory (if it hasn't already been used) and
-/// constructs the `PluginEditor`, sharing the same gateway/meter `Render`
-/// uses. Called by `editor.rs`'s `AUCocoaUIBase` factory class once it has
-/// recovered `instance_ptr` from the host's `AudioUnit` handle via
-/// [`K_GUI_HOST_STATE_PROPERTY`].
+/// Constructs a `PluginEditor` sharing the gateway/meter `Render` uses.
+/// Called by `editor.rs`'s `AUCocoaUIBase` factory class, each time the host
+/// opens the plugin's window, once it has recovered `instance_ptr` from the
+/// host's `AudioUnit` handle via [`K_GUI_HOST_STATE_PROPERTY`].
 ///
-/// Returns `None` if `instance_ptr` is null or the editor was already
-/// created once before (this crate, like `mkapk-vst3`, only supports
-/// constructing the editor a single time per instance).
+/// Returns `None` if `instance_ptr` is null.
 ///
 /// # Safety
 /// `instance_ptr` must be a currently-alive pointer this module's
@@ -1342,15 +1335,71 @@ pub(crate) unsafe fn build_editor(instance_ptr: *mut c_void) -> Option<Box<dyn P
     if instance_ptr.is_null() {
         return None;
     }
-    let state = unsafe { &mut (*(instance_ptr as *mut AuInstance)).state };
-    let make_editor = state.make_editor.take()?;
-    Some(make_editor(state.gateway.clone(), state.meter.clone()))
+    let state = unsafe { &(*(instance_ptr as *const AuInstance)).state };
+    Some(Box::new(SyncedEditor {
+        editor: (state.make_editor)(state.gateway.clone(), state.meter.clone()),
+        gateway: state.gateway.clone(),
+        shown: state.parameters.iter().map(|p| (p.id, None)).collect(),
+    }))
+}
+
+/// Tells the wrapped editor about parameter values it hasn't seen yet: the
+/// current ones when it opens, then every change (host automation included).
+struct SyncedEditor {
+    editor: Box<dyn PluginEditor>,
+    gateway: Arc<LockFreeParameterGateway>,
+    shown: Vec<(ParameterId, Option<NormalizedValue>)>,
+}
+
+impl PluginEditor for SyncedEditor {
+    fn open(&mut self, parent: ParentWindowHandle, host: &dyn EditorHost) {
+        self.editor.open(parent, host);
+    }
+
+    fn close(&mut self) {
+        self.editor.close();
+    }
+
+    fn resize(&mut self, size: Sizef) {
+        self.editor.resize(size);
+    }
+
+    fn idle(&mut self) {
+        for (id, shown) in &mut self.shown {
+            let current = self.gateway.get_normalized(*id);
+            if let Some(value) = current.filter(|_| current != *shown) {
+                *shown = current;
+                self.editor.on_parameter_changed(*id, value);
+            }
+        }
+        self.editor.idle();
+    }
+
+    fn on_parameter_changed(&mut self, id: ParameterId, value: NormalizedValue) {
+        self.editor.on_parameter_changed(id, value);
+    }
+
+    fn size_constraints(&self) -> SizeConstraints {
+        self.editor.size_constraints()
+    }
+
+    fn on_mouse_down(&mut self, event: &MouseEvent) -> EventResponse {
+        self.editor.on_mouse_down(event)
+    }
+
+    fn on_mouse_up(&mut self, event: &MouseEvent) -> EventResponse {
+        self.editor.on_mouse_up(event)
+    }
+
+    fn on_mouse_move(&mut self, event: &PointerEvent) -> EventResponse {
+        self.editor.on_mouse_move(event)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mkapk_host::{ChannelLayout, PluginEditor, SizeConstraints};
+    use mkapk_host::ChannelLayout;
 
     const GAIN_PARAM: ParameterId = ParameterId(1);
 
@@ -1654,6 +1703,80 @@ mod tests {
                 au_sys::noErr
             );
             assert_eq!((interface.Close)(self_ptr), au_sys::noErr);
+        }
+    }
+
+    fn test_instance(
+        make_editor: impl Fn(Arc<LockFreeParameterGateway>, PeakMeter) -> Box<dyn PluginEditor>
+        + 'static,
+    ) -> *mut c_void {
+        create_instance(
+            parameters(),
+            || {
+                Box::new(TestGainProcessor {
+                    gain: NormalizedValue::new(0.75),
+                })
+            },
+            make_editor,
+        ) as *mut c_void
+    }
+
+    #[test]
+    fn parameters_are_readable_before_initialize_and_unknown_ids_rejected() {
+        unsafe {
+            let instance = test_instance(|_, _| Box::new(NoOpEditor));
+            let global = au_sys::kAudioUnitScope_Global;
+            let mut value = 0.0_f32;
+            let status = au_get_parameter(instance, GAIN_PARAM.0, global, 0, &mut value);
+            assert_eq!((status, value), (au_sys::noErr, 0.75));
+            assert_eq!(
+                au_set_parameter(instance, 99, global, 0, 0.5, 0),
+                au_sys::kAudioUnitErr_InvalidParameter
+            );
+            au_close(instance);
+        }
+    }
+
+    #[test]
+    fn editor_can_be_reopened_and_follows_parameters() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct RecordingEditor(Rc<RefCell<Vec<f64>>>);
+
+        impl PluginEditor for RecordingEditor {
+            fn open(&mut self, _parent: ParentWindowHandle, _host: &dyn EditorHost) {}
+            fn close(&mut self) {}
+            fn resize(&mut self, _size: Sizef) {}
+            fn idle(&mut self) {}
+            fn on_parameter_changed(&mut self, _id: ParameterId, value: NormalizedValue) {
+                self.0.borrow_mut().push(value.get());
+            }
+            fn size_constraints(&self) -> SizeConstraints {
+                SizeConstraints::default()
+            }
+        }
+
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let seen_by_editor = seen.clone();
+        unsafe {
+            let instance =
+                test_instance(move |_, _| Box::new(RecordingEditor(seen_by_editor.clone())));
+            for _ in 0..2 {
+                let mut editor = build_editor(instance).expect("the editor opens every time");
+                editor.idle();
+                editor.idle();
+            }
+            assert_eq!(*seen.borrow(), [0.75, 0.75]);
+
+            let mut editor = build_editor(instance).unwrap();
+            editor.idle();
+            let global = au_sys::kAudioUnitScope_Global;
+            au_set_parameter(instance, GAIN_PARAM.0, global, 0, 0.25, 0);
+            editor.idle();
+            assert_eq!(*seen.borrow(), [0.75, 0.75, 0.75, 0.25]);
+            drop(editor);
+            au_close(instance);
         }
     }
 
